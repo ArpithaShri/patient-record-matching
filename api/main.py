@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from api.config import get_settings
-from api.routes import health, version
+from api.routes import health, match, version
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -23,6 +23,9 @@ class JsonLogFormatter(logging.Formatter):
         }
         if hasattr(record, "error_type"):
             payload["error_type"] = record.error_type
+        for field in ("request_id", "matcher_mode", "requested_k", "returned_count"):
+            if hasattr(record, field):
+                payload[field] = getattr(record, field)
         return json.dumps(payload, ensure_ascii=False)
 
 
@@ -40,7 +43,7 @@ def configure_logging(level: str) -> None:
 
 
 def create_app() -> FastAPI:
-    """Build the application and register Phase 1 routes."""
+    """Build the application and register the available API routes."""
     settings = get_settings()
     configure_logging(settings.log_level)
     application = FastAPI(
@@ -51,6 +54,7 @@ def create_app() -> FastAPI:
         redoc_url="/redoc",
     )
     application.include_router(health.router)
+    application.include_router(match.router)
     application.include_router(version.router)
     return application
 
