@@ -64,10 +64,13 @@ Set `POSTGRES_PASSWORD` in the shell or ignored local Compose `.env`, then run:
 
 ```powershell
 $env:POSTGRES_PASSWORD = '<your local-only password>'
+$env:GIT_COMMIT_SHA = (git rev-parse HEAD)
 docker compose up --build
 ```
 
 Replace the placeholder with a local-only secret and do not commit it. Then use `/docs`, `/health`, `/version`. Compose starts PostgreSQL and the API, but schema loading and least-privilege roles remain an explicit `db.setup_all` action. `docker compose down` stops services; `docker compose down -v` also deletes the local database volume.
+
+The committed `.env.example` uses host PostgreSQL port `5436` and API port `8001` to avoid common local conflicts. The API container reaches PostgreSQL using Compose DNS (`db:5432`); host-side database tools use `127.0.0.1:5436`. Configure `DATABASE_URL` with `db:5432` in `.env` for Compose. If running Uvicorn directly on Windows, change it to `127.0.0.1:5436`. Never stop unrelated containers to free ports.
 
 ## Troubleshooting
 
