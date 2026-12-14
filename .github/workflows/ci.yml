@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.8"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: >-
+          python -m ruff check api scripts/error_slices.py tests/test_api.py
+          tests/test_review_api.py tests/test_review_repository.py
+          tests/test_review_service.py tests/test_feature_evidence_adapter.py
+          tests/test_error_slices.py scripts/run_tests_in_isolated_copy.py
+
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.8"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: API, matching, feature and review unit tests
+        run: >-
+          python -m pytest -q tests/test_api.py tests/test_review_api.py
+          tests/test_review_repository.py tests/test_review_service.py
+          tests/test_features.py tests/test_blocking.py tests/test_feature_evidence_adapter.py
+          tests/test_error_slices.py
+
+  generated-data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.8"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Generate full synthetic workspace in runner checkout
+        run: |
+          python -m scripts.generate_master
+          python -m scripts.generate_sources
+          python -m scripts.generate_ground_truth
+          python -m scripts.validate_dataset
+          python -m scripts.split_dataset
+          python -m scripts.validate_dataset --check-splits
+          python -m scripts.generate_kickoff_extensions
+          python -m scripts.validate_dataset --check-splits --check-extensions
+          python -m scripts.verify_incremental_batch
+      - name: Full generated-data pipeline tests
+        run: python -m pytest -q tests/test_pipeline.py
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18.3
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
+          POSTGRES_DB: patient_matching
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d patient_matching"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.8"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Configure ephemeral CI database credentials
+        env:
+          CI_POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
+          CI_MATCHER_PASSWORD: ${{ secrets.CI_MATCHER_PASSWORD }}
+          CI_EVALUATOR_PASSWORD: ${{ secrets.CI_EVALUATOR_PASSWORD }}
+        run: |
+          test -n "$CI_POSTGRES_PASSWORD" -a -n "$CI_MATCHER_PASSWORD" -a -n "$CI_EVALUATOR_PASSWORD" || (echo "Set CI_POSTGRES_PASSWORD, CI_MATCHER_PASSWORD, and CI_EVALUATOR_PASSWORD repository secrets" && exit 1)
+          cat > .env <<EOF
+          PGHOST=127.0.0.1
+          PGPORT=5432
+          PGDATABASE=patient_matching
+          PGUSER=postgres
+          PGPASSWORD=$CI_POSTGRES_PASSWORD
+          MATCHING_DB_USER=track_e_matcher
+          MATCHING_DB_PASSWORD=$CI_MATCHER_PASSWORD
+          EVAL_DB_USER=track_e_evaluator
+          EVAL_DB_PASSWORD=$CI_EVALUATOR_PASSWORD
+          EOF
+      - run: python -m db.setup_all --mode team
+      - name: PostgreSQL integrity and evaluation integration tests
+        run: python -m pytest -q tests/test_database.py tests/test_evaluation.py
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start API plus PostgreSQL
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
+          GIT_COMMIT_SHA: ${{ github.sha }}
+        run: |
+          test -n "$POSTGRES_PASSWORD" || (echo "Set CI_POSTGRES_PASSWORD repository secret" && exit 1)
+          docker compose up --build -d
+          for attempt in $(seq 1 30); do
+            if curl --fail http://localhost:8000/health; then break; fi
+            sleep 2
+          done
+          curl --fail http://localhost:8000/version
+          curl --fail http://localhost:8000/openapi.json
+          docker compose down -v

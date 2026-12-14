@@ -11,6 +11,8 @@ __pycache__/
 *$py.class
 .pytest_cache/
 .ruff_cache/
+build/
+artifacts/
 
 # Local databases and data directories (not the tracked singular dataset/ tree)
 *.db
@@ -32,9 +34,6 @@ dataset/master_patients.csv
 dataset/extensions/
 dataset/splits/test_sealed/ground_truth.csv
 dataset/_internal/
-
-# Excluded local documentation
-AI_USAGE.md
 
 # OS/editor noise and logs
 .DS_Store
