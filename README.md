@@ -169,7 +169,7 @@ python -m scripts.run_tests_in_isolated_copy
 python -m ruff check api scripts/error_slices.py scripts/run_tests_in_isolated_copy.py tests/test_api.py tests/test_review_api.py tests/test_review_repository.py tests/test_review_service.py tests/test_feature_evidence_adapter.py tests/test_error_slices.py
 ```
 
-The isolated test command generates required workspace data in a temporary source copy, runs all pytest tests, then removes the copy. `python -m pytest -q` runs directly against the current checkout and requires a full generated workspace. `make setup`, `make test`, `make lint`, `make run`, `make generate`, `make load`, and `make evaluate PREDICTIONS_CSV=...` are available where GNU Make is installed. CI has separate lint, unit, generated-data, PostgreSQL integration and Docker smoke jobs. CI requires repository secrets `CI_POSTGRES_PASSWORD`, `CI_MATCHER_PASSWORD`, and `CI_EVALUATOR_PASSWORD`.
+The isolated test command generates required workspace data in a temporary source copy, runs all pytest tests, then removes the copy. `python -m pytest -q` runs directly against the current checkout and requires a full generated workspace. `make setup`, `make test`, `make lint`, `make run`, `make generate`, `make load`, and `make evaluate PREDICTIONS_CSV=...` are available where GNU Make is installed. CI has separate lint, unit, generated-data, PostgreSQL integration and Docker smoke jobs. CI generates ephemeral credentials at runtime and does not require repository secrets for these jobs.
 
 ### Verification status and limitations
 

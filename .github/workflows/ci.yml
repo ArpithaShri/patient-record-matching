@@ -61,18 +61,6 @@ jobs:
 
   postgres-integration:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:18.3
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
-          POSTGRES_DB: patient_matching
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d patient_matching"
-          --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -80,13 +68,40 @@ jobs:
           python-version: "3.14.8"
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - name: Configure ephemeral CI database credentials
-        env:
-          CI_POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
-          CI_MATCHER_PASSWORD: ${{ secrets.CI_MATCHER_PASSWORD }}
-          CI_EVALUATOR_PASSWORD: ${{ secrets.CI_EVALUATOR_PASSWORD }}
+      - name: Generate isolated CI database credentials
+        shell: bash
         run: |
-          test -n "$CI_POSTGRES_PASSWORD" -a -n "$CI_MATCHER_PASSWORD" -a -n "$CI_EVALUATOR_PASSWORD" || (echo "Set CI_POSTGRES_PASSWORD, CI_MATCHER_PASSWORD, and CI_EVALUATOR_PASSWORD repository secrets" && exit 1)
+          set -euo pipefail
+          CI_POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          CI_MATCHER_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          CI_EVALUATOR_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          echo "::add-mask::$CI_POSTGRES_PASSWORD"
+          echo "::add-mask::$CI_MATCHER_PASSWORD"
+          echo "::add-mask::$CI_EVALUATOR_PASSWORD"
+          {
+            echo "CI_POSTGRES_PASSWORD=$CI_POSTGRES_PASSWORD"
+            echo "CI_MATCHER_PASSWORD=$CI_MATCHER_PASSWORD"
+            echo "CI_EVALUATOR_PASSWORD=$CI_EVALUATOR_PASSWORD"
+          } >> "$GITHUB_ENV"
+      - name: Start isolated PostgreSQL with password authentication
+        run: |
+          docker run --detach --name ci-postgres \
+            --publish 5432:5432 \
+            --env POSTGRES_USER=postgres \
+            --env "POSTGRES_PASSWORD=$CI_POSTGRES_PASSWORD" \
+            --env POSTGRES_DB=patient_matching \
+            --health-cmd "pg_isready -U postgres -d patient_matching" \
+            --health-interval 5s --health-timeout 3s --health-retries 20 \
+            postgres:18.3
+          for attempt in $(seq 1 30); do
+            if docker exec ci-postgres pg_isready -U postgres -d patient_matching; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec ci-postgres pg_isready -U postgres -d patient_matching
+      - name: Configure isolated CI database credentials
+        run: |
           cat > .env <<EOF
           PGHOST=127.0.0.1
           PGPORT=5432
@@ -101,17 +116,20 @@ jobs:
       - run: python -m db.setup_all --mode team
       - name: PostgreSQL integrity and evaluation integration tests
         run: python -m pytest -q tests/test_database.py tests/test_evaluation.py
+      - name: Stop isolated PostgreSQL container
+        if: always()
+        run: docker rm --force ci-postgres || true
 
   docker-smoke:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build and start API plus PostgreSQL
-        env:
-          POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
-          GIT_COMMIT_SHA: ${{ github.sha }}
         run: |
-          test -n "$POSTGRES_PASSWORD" || (echo "Set CI_POSTGRES_PASSWORD repository secret" && exit 1)
+          set -euo pipefail
+          export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          export GIT_COMMIT_SHA="${{ github.sha }}"
           docker compose up --build -d
           for attempt in $(seq 1 30); do
             if curl --fail http://localhost:8000/health; then break; fi
@@ -119,4 +137,6 @@ jobs:
           done
           curl --fail http://localhost:8000/version
           curl --fail http://localhost:8000/openapi.json
-          docker compose down -v
+      - name: Stop API and PostgreSQL containers
+        if: always()
+        run: docker compose down --volumes --remove-orphans
