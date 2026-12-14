@@ -40,7 +40,9 @@ This single command automatically:
 1. Creates the database specified in `PGDATABASE` if it does not exist.
 2. Applies ordered SQL migrations in `db/migrations/` (tracked in `public.schema_migrations`).
 3. Provisions strict non-superuser RBAC roles (`MATCHING_DB_USER` and `EVAL_DB_USER`, both with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS` and zero admin group memberships).
-4. Loads all `230,000` records, `140,250` master identities, `200,000` baseline split assignments, and `29,108` labeled `dev_pairs` atomically via temporary staging tables + `COPY FROM STDIN` + existing-row consistency verification.
+4. Loads all `230,000` source records, `200,000` baseline split assignments (`train`/`dev`/`test`), and `29,108` labeled `dev_pairs` atomically via temporary staging tables + `COPY FROM STDIN` + existing-row consistency verification:
+   - **Team / Unsealed Mode (default when cloning from Git without `dataset/ground_truth.csv`, `dataset/master_patients.csv`, or `dataset/extensions/`):** Loads only non-sealed train (`139,978`) + dev (`20,011`) = `159,989` ground-truth rows and skips extension ground truth (`0` sealed test labels and `0` indirect sealed-test patient IDs in the database).
+   - **Full Evaluation Mode (when `dataset/master_patients.csv`, `dataset/ground_truth.csv`, and `dataset/extensions/` exist locally):** Also loads canonical baseline + extension master identities (`140,250`), extension ground truth (`30,000`), and the `40,011` sealed test rows (`is_sealed = TRUE`).
 5. Runs `db.validate_db` to verify counts, foreign keys, zero entity/cluster leakage, canonical pair ordering, chronology, and live RBAC denial of `eval.*` for the matching role.
 
 ### Optional: Modular Stage-by-Stage Commands
