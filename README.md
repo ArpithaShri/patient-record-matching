@@ -4,6 +4,23 @@ Reproducible, modular Python pipeline for the ValueHealth AI Hackathon – Track
 - **Synthetic Dataset Generator:** `200,000`-record baseline across four independent healthcare source systems plus separate kickoff extensions (**Source E** `20,000` + **Late Batch** `10,000` = `230,000` combined records), with entity- & cluster-isolated `train`/`dev`/`sealed test` splits.
 - **Portable Local PostgreSQL Database Layer:** Three-schema architecture (`raw`, `matching`, `eval`), strict role-based access control (RBAC) isolating evaluation ground truth from matching pipelines, atomic staging-table CSV loading with consistency checks, and automated validation.
 
+- **Standalone Pairwise F1 Evaluator (`evaluation/`):** Exact $O(N)$ pairwise precision, recall, F1, TP/FP/FN reporting with separate development and sealed-test entrypoints strictly enforcing PostgreSQL `EVAL_DB_USER` isolation.
+
+---
+
+## Pairwise F1 Evaluation (`evaluation/`)
+
+See [docs/EVALUATION.md](docs/EVALUATION.md) for full usage, Python API, and input format contracts.
+
+```powershell
+# Development split evaluation (from PostgreSQL matching run or CSV)
+python -m evaluation.cli --split dev --run-id <run_id> --dev-pair-diagnostics
+python -m evaluation.cli --split dev --predictions-csv path/to/preds.csv --gt-source csv
+
+# Sealed test evaluation (PostgreSQL EVAL_DB_USER only; aggregate metrics only)
+python -m evaluation.cli --split sealed_test --run-id <run_id> --confirm-sealed-eval
+```
+
 ---
 
 ## PostgreSQL Setup (Fresh Windows Machine — No Docker)
