@@ -39,3 +39,7 @@ dataset/_internal/
 .DS_Store
 Thumbs.db
 *.log
+
+# Local data and temporary backups
+sample_5000.csv
+requirements_local_backup.txt
