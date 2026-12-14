@@ -1,34 +1,42 @@
-# Environment secrets & database credentials
+# Environment files and credentials
 .env
 .env.*
 !.env.example
 
-# PostgreSQL dumps & backups
+# Python environments, caches and artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Local databases and data directories (not the tracked singular dataset/ tree)
+*.db
+*.sqlite
+*.sqlite3
+data/
+datasets/
+
+# PostgreSQL dumps and backups
 *.dump
 *.pgdump
 *.backup
 *.sql.gz
 pg_dump*
 
-# Excluded local documentation
-AI_USAGE.md
-
-# Excluded sensitive / sealed ground truth, extension GT & internal generation scratch files
+# Explicitly excluded sensitive/sealed ground truth and generation files
 dataset/ground_truth.csv
 dataset/master_patients.csv
 dataset/extensions/
 dataset/splits/test_sealed/ground_truth.csv
 dataset/_internal/
 
-# Python caches & artifacts
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
-.venv/
-venv/
+# Excluded local documentation
+AI_USAGE.md
 
-# OS / editor noise
+# OS/editor noise and logs
 .DS_Store
 Thumbs.db
 *.log
