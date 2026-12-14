@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from api.config import get_settings
-from api.routes import health, match, version
+from api.routes import health, match, review, version
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -55,6 +55,7 @@ def create_app() -> FastAPI:
     )
     application.include_router(health.router)
     application.include_router(match.router)
+    application.include_router(review.router)
     application.include_router(version.router)
     return application
 

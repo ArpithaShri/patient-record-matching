@@ -1,6 +1,7 @@
 """Request and response schemas for the API."""
 
 from datetime import UTC, date, datetime
+from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -16,6 +17,8 @@ from pydantic_core import PydanticCustomError
 
 from api.services.reason_codes import Reason, ReasonCode, RecommendedAction
 from api.services.score_bands import DecisionBand
+
+FeatureValue = bool | FiniteFloat | list[str] | None
 
 
 class HealthResponse(BaseModel):
@@ -40,36 +43,74 @@ class VersionResponse(BaseModel):
 
 
 class MatchRequest(BaseModel):
-    """Provisional patient record fields accepted by POST /match."""
+    """Patient fields accepted in API and teammate dataset vocabularies."""
 
     model_config = ConfigDict(extra="forbid")
 
     record_id: str | None = Field(default=None, max_length=128)
+    source_record_id: str | None = Field(default=None, max_length=128, exclude=True)
     first_name: str | None = Field(default=None, max_length=128)
     middle_name: str | None = Field(default=None, max_length=128)
     last_name: str | None = Field(default=None, max_length=128)
     full_name: str | None = Field(default=None, max_length=256)
-    date_of_birth: date | None = None
+    patient_name: str | None = Field(default=None, max_length=256, exclude=True)
+    date_of_birth: date | str | None = None
+    dob: str | None = Field(default=None, max_length=32, exclude=True)
+    date_of_birth_raw: str | None = Field(default=None, max_length=32, exclude=True)
     gender: str | None = Field(default=None, max_length=64)
+    sex: str | None = Field(default=None, max_length=64, exclude=True)
+    gender_raw: str | None = Field(default=None, max_length=64, exclude=True)
     phone_number: str | None = Field(default=None, max_length=64)
+    contact_phone: str | None = Field(default=None, max_length=64, exclude=True)
+    phone_number_raw: str | None = Field(default=None, max_length=64, exclude=True)
     address: str | None = Field(default=None, max_length=512)
+    residential_address: str | None = Field(default=None, max_length=512, exclude=True)
+    address_raw: str | None = Field(default=None, max_length=512, exclude=True)
     postal_code: str | None = Field(default=None, max_length=32)
+    # These are intentionally separate: an unclassified raw value may be full,
+    # masked, or partial; the partial field is explicitly identified as partial.
+    insurance_member_number: str | None = Field(default=None, max_length=128)
+    insurance_member_number_raw: str | None = Field(
+        default=None, max_length=128, exclude=True
+    )
     insurance_member_partial: str | None = Field(default=None, max_length=128)
+    insurance_partial_id: str | None = Field(
+        default=None, max_length=128, exclude=True
+    )
     source_system: str | None = Field(default=None, max_length=128)
+    record_date: str | None = Field(default=None, max_length=32)
+    visit_timestamp: str | None = Field(default=None, max_length=64)
+    email_address: str | None = Field(default=None, max_length=320)
     k: Annotated[StrictInt, Field(ge=1, le=50)] = 5
 
     @field_validator(
         "record_id",
+        "source_record_id",
         "first_name",
         "middle_name",
         "last_name",
         "full_name",
+        "patient_name",
+        "dob",
+        "date_of_birth_raw",
         "gender",
+        "sex",
+        "gender_raw",
         "phone_number",
+        "contact_phone",
+        "phone_number_raw",
         "address",
+        "residential_address",
+        "address_raw",
         "postal_code",
+        "insurance_member_number",
+        "insurance_member_number_raw",
         "insurance_member_partial",
+        "insurance_partial_id",
         "source_system",
+        "record_date",
+        "visit_timestamp",
+        "email_address",
     )
     @classmethod
     def reject_blank_strings(cls, value: str | None) -> str | None:
@@ -77,26 +118,152 @@ class MatchRequest(BaseModel):
             raise ValueError("must not be blank")
         return value
 
-    @field_validator("date_of_birth")
+    @field_validator("date_of_birth", "dob", "date_of_birth_raw")
     @classmethod
-    def reject_future_date_of_birth(cls, value: date | None) -> date | None:
-        if value is not None and value > datetime.now(UTC).date():
+    def reject_future_date_of_birth(
+        cls, value: date | str | None
+    ) -> date | str | None:
+        parsed = value
+        if isinstance(value, str):
+            try:
+                parsed = date.fromisoformat(value)
+            except ValueError:
+                if (
+                    len(value) == 10
+                    and value[4] == "-"
+                    and value[7] == "-"
+                ):
+                    raise ValueError("date_of_birth must be a valid ISO date") from None
+                return value
+        if isinstance(parsed, date) and parsed > datetime.now(UTC).date():
             raise ValueError("date_of_birth must not be in the future")
         return value
+
+    @model_validator(mode="after")
+    def aliases_must_agree(self) -> "MatchRequest":
+        self._require_same_values("record_id", self.record_id, self.source_record_id)
+        self._require_same_values("full_name", self.full_name, self.patient_name)
+        self._require_same_values(
+            "date_of_birth",
+            self.date_of_birth,
+            self.dob,
+            self.date_of_birth_raw,
+        )
+        self._require_same_values("gender", self.gender, self.sex, self.gender_raw)
+        self._require_same_values(
+            "phone_number",
+            self.phone_number,
+            self.contact_phone,
+            self.phone_number_raw,
+        )
+        self._require_same_values(
+            "address",
+            self.address,
+            self.residential_address,
+            self.address_raw,
+        )
+        self._require_same_values(
+            "insurance_member_number",
+            self.insurance_member_number,
+            self.insurance_member_number_raw,
+        )
+        self._require_same_values(
+            "insurance_member_partial",
+            self.insurance_member_partial,
+            self.insurance_partial_id,
+        )
+        return self
+
+    @staticmethod
+    def _require_same_values(*named_values: object) -> None:
+        label, *values = named_values
+        present = [value for value in values if value is not None]
+        if len(present) > 1:
+            first = present[0]
+            for value in present[1:]:
+                if isinstance(first, date) and isinstance(value, str):
+                    try:
+                        equal = first == date.fromisoformat(value)
+                    except ValueError:
+                        equal = False
+                elif isinstance(value, date) and isinstance(first, str):
+                    try:
+                        equal = value == date.fromisoformat(first)
+                    except ValueError:
+                        equal = False
+                else:
+                    equal = value == first
+                if not equal:
+                    raise ValueError(f"conflicting values supplied for {label} aliases")
+
+    def to_matcher_record(self) -> dict[str, object]:
+        """Translate teammate column names while retaining legacy API fields."""
+        record = self.model_dump(
+            mode="json",
+            exclude={
+                "k",
+                "source_record_id",
+                "patient_name",
+                "dob",
+                "date_of_birth_raw",
+                "sex",
+                "gender_raw",
+                "contact_phone",
+                "phone_number_raw",
+                "residential_address",
+                "address_raw",
+                "insurance_member_number_raw",
+                "insurance_partial_id",
+            },
+            exclude_none=True,
+        )
+        mappings = (
+            ("record_id", self.source_record_id),
+            ("full_name", self.patient_name),
+            ("date_of_birth", self.dob),
+            ("date_of_birth", self.date_of_birth_raw),
+            ("gender", self.sex),
+            ("gender", self.gender_raw),
+            ("phone_number", self.contact_phone),
+            ("phone_number", self.phone_number_raw),
+            ("address", self.residential_address),
+            ("address", self.address_raw),
+            ("insurance_member_number", self.insurance_member_number_raw),
+            ("insurance_member_partial", self.insurance_partial_id),
+        )
+        for field, value in mappings:
+            if value is not None:
+                record.setdefault(field, value)
+
+        # The matching feature contract uses patient_name and source_record_id.
+        if self.source_record_id is not None:
+            record["source_record_id"] = self.source_record_id
+        if self.patient_name is not None:
+            record["patient_name"] = self.patient_name
+        elif self.full_name is not None:
+            record["patient_name"] = self.full_name
+        return record
 
     @model_validator(mode="after")
     def require_identifying_value(self) -> "MatchRequest":
         identifying_fields = (
             self.record_id,
+            self.source_record_id,
             self.first_name,
             self.middle_name,
             self.last_name,
             self.full_name,
+            self.patient_name,
             self.date_of_birth,
+            self.dob,
+            self.date_of_birth_raw,
             self.phone_number,
             self.address,
             self.postal_code,
             self.insurance_member_partial,
+            self.insurance_partial_id,
+            self.insurance_member_number,
+            self.insurance_member_number_raw,
         )
         if all(value is None for value in identifying_fields):
             raise ValueError("at least one identifying field is required")
@@ -111,9 +278,7 @@ class MatchCandidate(BaseModel):
     record_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     score: Annotated[FiniteFloat, Field(ge=0, le=1)]
     band: DecisionBand
-    features: dict[str, bool | FiniteFloat | str | list[str] | None] = Field(
-        default_factory=dict
-    )
+    features: dict[str, FeatureValue] = Field(default_factory=dict)
     reasons: list[Reason]
     requires_review: bool
     safety_flags: list[ReasonCode]
@@ -137,9 +302,7 @@ class CandidateEvidence(BaseModel):
     record_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     score: Annotated[FiniteFloat, Field(ge=0, le=1)]
     band: DecisionBand | None = None
-    features: dict[str, bool | FiniteFloat | str | list[str] | None] = Field(
-        default_factory=dict
-    )
+    features: dict[str, FeatureValue] = Field(default_factory=dict)
 
     @field_validator("score", mode="before")
     @classmethod
@@ -181,3 +344,169 @@ class MatchResponse(BaseModel):
             if candidate.band is DecisionBand.REVIEW and not candidate.requires_review:
                 raise ValueError("review band requires manual review")
         return self
+
+
+class ReviewStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class MergeStatus(StrEnum):
+    NOT_STARTED = "not_started"
+    LINK_PENDING = "link_pending"
+    NOT_APPLICABLE = "not_applicable"
+
+
+class ReviewDecisionRequest(BaseModel):
+    """Reviewer decision payload; reviewer identity comes from authentication."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approve", "reject"]
+    decision_reason: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("decision_reason")
+    @classmethod
+    def require_nonblank_justification(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("decision_reason must not be blank")
+        return value.strip()
+
+
+class ReviewEnqueueRequest(BaseModel):
+    """Service input that preserves matching evidence for human assessment."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    record_a: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    record_b: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    score: Annotated[FiniteFloat, Field(ge=0, le=1)]
+    raw_band: DecisionBand
+    recommended_action: RecommendedAction
+    reasons: list[Reason] = Field(default_factory=list)
+    safety_flags: list[ReasonCode] = Field(default_factory=list)
+    features: dict[str, FeatureValue] = Field(default_factory=dict)
+    model_version: str | None = None
+    matcher_mode: Literal["stub", "ml"]
+    is_synthetic: bool = False
+
+    @field_validator("score", mode="before")
+    @classmethod
+    def reject_boolean_score(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise PydanticCustomError("boolean_score", "score must not be a boolean")
+        return value
+
+    @model_validator(mode="after")
+    def validate_review_pair_and_action(self) -> "ReviewEnqueueRequest":
+        if self.record_a == self.record_b:
+            raise ValueError("record_a and record_b must be different")
+        if self.recommended_action is not RecommendedAction.MANUAL_REVIEW:
+            raise ValueError(
+                "only candidates recommended for manual review can be queued"
+            )
+        return self
+
+
+class ReviewAuditEvent(BaseModel):
+    """Immutable audit event for one successful review decision."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    event_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
+    review_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
+    previous_status: ReviewStatus
+    new_status: Literal[ReviewStatus.APPROVED, ReviewStatus.REJECTED]
+    reviewer_id: str = Field(min_length=1, max_length=128)
+    decision_reason: str = Field(min_length=1, max_length=2000)
+    timestamp: datetime
+    model_version: str | None = None
+
+    @field_validator("timestamp")
+    @classmethod
+    def require_aware_event_timestamp(cls, value: datetime) -> datetime:
+        if (
+            value.tzinfo is None
+            or value.utcoffset() is None
+            or value.utcoffset().total_seconds() != 0
+        ):
+            raise ValueError("timestamp must be timezone-aware UTC")
+        return value
+
+
+class ReviewRecord(BaseModel):
+    """Review request and its current decision plus preserved match evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    review_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
+    record_a: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    record_b: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    score: Annotated[FiniteFloat, Field(ge=0, le=1)]
+    raw_band: DecisionBand
+    recommended_action: RecommendedAction
+    reason_codes: list[ReasonCode]
+    reasons: list[Reason]
+    safety_flags: list[ReasonCode]
+    features: dict[str, FeatureValue]
+    model_version: str | None
+    matcher_mode: Literal["stub", "ml"]
+    is_synthetic: bool
+    status: ReviewStatus
+    created_at: datetime
+    reviewed_at: datetime | None = None
+    reviewer_id: str | None = None
+    decision_reason: str | None = None
+    merge_status: MergeStatus = MergeStatus.NOT_STARTED
+    audit_history: list[ReviewAuditEvent] = Field(default_factory=list)
+
+    @field_validator("created_at", "reviewed_at")
+    @classmethod
+    def require_aware_review_timestamps(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (
+            value.tzinfo is None
+            or value.utcoffset() is None
+            or value.utcoffset().total_seconds() != 0
+        ):
+            raise ValueError("timestamps must be timezone-aware UTC")
+        return value
+
+    @model_validator(mode="after")
+    def validate_pair_and_decision_fields(self) -> "ReviewRecord":
+        if self.record_a == self.record_b:
+            raise ValueError("record_a and record_b must be different")
+        if self.status is ReviewStatus.PENDING and any(
+            value is not None
+            for value in (self.reviewed_at, self.reviewer_id, self.decision_reason)
+        ):
+            raise ValueError("pending reviews cannot contain decision fields")
+        if self.status is ReviewStatus.APPROVED and (
+            self.reviewed_at is None
+            or self.reviewer_id is None
+            or self.decision_reason is None
+            or self.merge_status is not MergeStatus.LINK_PENDING
+        ):
+            raise ValueError(
+                "approved reviews require a recorded decision and pending link"
+            )
+        if self.status is ReviewStatus.REJECTED and (
+            self.reviewed_at is None
+            or self.reviewer_id is None
+            or self.decision_reason is None
+            or self.merge_status is not MergeStatus.NOT_APPLICABLE
+        ):
+            raise ValueError("rejected reviews require a recorded decision")
+        return self
+
+
+class ReviewListResponse(BaseModel):
+    """Paginated queue page with its total matching count and persistence mode."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ReviewRecord]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=100)
+    offset: int = Field(ge=0)
+    repository_mode: Literal["memory", "postgres"]

@@ -40,6 +40,10 @@ class Settings(BaseSettings):
         le=1,
         description="Provisional development threshold; replace with calibrated model policy.",
     )
+    review_repository_mode: Literal["memory", "postgres"] = "memory"
+    review_api_key: SecretStr | None = None
+    reviewer_id: str = Field(default="demo-reviewer", min_length=1, max_length=128)
+    review_load_demo_fixtures: bool = False
 
     @field_validator("auto_match_threshold", "review_threshold", mode="before")
     @classmethod
@@ -54,6 +58,20 @@ class Settings(BaseSettings):
     def validate_threshold_order(self) -> "Settings":
         if self.review_threshold >= self.auto_match_threshold:
             raise ValueError("REVIEW_THRESHOLD must be less than AUTO_MATCH_THRESHOLD")
+        if not self.reviewer_id.strip():
+            raise ValueError("REVIEWER_ID must not be blank")
+        if self.app_environment == "production":
+            if self.review_repository_mode != "postgres":
+                raise ValueError("production requires REVIEW_REPOSITORY_MODE=postgres")
+            if (
+                self.review_api_key is None
+                or not self.review_api_key.get_secret_value()
+            ):
+                raise ValueError("production requires REVIEW_API_KEY")
+            if self.reviewer_id == "demo-reviewer":
+                raise ValueError("production requires an explicit REVIEWER_ID")
+            if self.review_load_demo_fixtures:
+                raise ValueError("synthetic review fixtures are disabled in production")
         return self
 
 
