@@ -1,0 +1,37 @@
+{
+  "split_seed": 20260499,
+  "scale": 1.0,
+  "counts": {
+    "train": {
+      "records": 139978,
+      "master_patients": 92203,
+      "clusters": 86124
+    },
+    "dev": {
+      "records": 20011,
+      "master_patients": 13201,
+      "clusters": 12324
+    },
+    "test": {
+      "records": 40011,
+      "master_patients": 26346,
+      "clusters": 24605
+    }
+  },
+  "dev_pairs_breakdown": {
+    "random_negative": 15000,
+    "match": 10976,
+    "hard_negative_family": 2337,
+    "hard_negative_lookalike": 460,
+    "hard_negative_twin": 335
+  },
+  "sha256": {
+    "train_records": "fcf48545fcba7aa328582c43dc37f952f977a3ddd5c8304b2646b621f96e2783",
+    "train_ground_truth": "0684ddaf1d65966d7e5c1d86f03c44a9a1f370e268d162f8404c97e44151459c",
+    "dev_records": "f34579f1ff34cb46f3ed5477fcc17d1d82302e066b36d729278712cd731de9bf",
+    "dev_ground_truth": "edeeda5b858541c71c724cb4c5801c2b374fd85672aa1f4a17f516f7a4df0d56",
+    "test_records": "2df5c019b101ed162ecd3d8d14d1b0bd775949dd7b9fc850eb71f22d765cab9e",
+    "test_ground_truth": "d70aa0285851e1acd6cbb85f305837274c2ad33cb3dfb0e3efa46e2b74730e6b",
+    "dev_pairs": "3f85d6d698cdc37e315d83f4163db7eef43b2d0f0605e70bd058a4430b5e28c9"
+  }
+}
