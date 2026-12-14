@@ -160,7 +160,7 @@ The error-slice tool uses only unsealed dev pairs, records and ground truth. It 
 
 ### PostgreSQL and Docker
 
-Follow the existing PostgreSQL setup above and [docs/runbook.md](docs/runbook.md). `python -m db.setup_all --mode team` initializes unsealed team data. `docker compose up --build` starts the API at host port `8001` and PostgreSQL at host port `5436` by default, avoiding common local conflicts; the named DB volume persists until explicitly removed. Compose API database URLs use the hostname `db:5432`; host tools use `127.0.0.1:5436`. The app uses an actual database health check when `DATABASE_URL` is configured. Docker images exclude datasets, sealed labels, `.env`, and local virtual environments.
+Follow the existing PostgreSQL setup above and [docs/runbook.md](docs/runbook.md). `python -m db.setup_all --mode team` initializes unsealed team data. After configuring ignored `.env`, `docker compose -p patientgraph-local up --build -d` starts the API at host port `8001` and PostgreSQL at host port `5436` by default, avoiding common local conflicts; the named DB volume persists until explicitly removed. Compose API database URLs use hostname `db:5432`; host tools use `127.0.0.1:5436`. The app uses an actual database health check when `DATABASE_URL` is configured. Docker images exclude datasets, sealed labels, `.env`, and local virtual environments.
 
 ### Testing, lint and reproducibility
 

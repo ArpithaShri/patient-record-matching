@@ -60,15 +60,14 @@ There is no team trainer or real scoring pipeline in this repository, so a predi
 
 ## Docker Compose
 
-Set `POSTGRES_PASSWORD` in the shell or ignored local Compose `.env`, then run:
+For a new checkout, copy `.env.example` to `.env`, replace the placeholders with unique local passwords, and keep `POSTGRES_PASSWORD` equal to `PGPASSWORD`. Set `MATCHING_DB_PASSWORD`, `EVAL_DB_PASSWORD`, and `REVIEW_API_KEY` to separate random values. The ignored `.env` in this workspace is already configured. Start the project with:
 
 ```powershell
-$env:POSTGRES_PASSWORD = '<your local-only password>'
 $env:GIT_COMMIT_SHA = (git rev-parse HEAD)
-docker compose up --build
+docker compose -p patientgraph-local up --build -d
 ```
 
-Replace the placeholder with a local-only secret and do not commit it. Then use `/docs`, `/health`, `/version`. Compose starts PostgreSQL and the API, but schema loading and least-privilege roles remain an explicit `db.setup_all` action. `docker compose down` stops services; `docker compose down -v` also deletes the local database volume.
+Then use `/docs`, `/health`, and `/version` at `http://127.0.0.1:8001`. Compose starts PostgreSQL and the API, but schema loading and least-privilege roles remain an explicit `db.setup_all --mode team` action. `docker compose -p patientgraph-local down` stops this project only; `down -v` also deletes its local database volume.
 
 The committed `.env.example` uses host PostgreSQL port `5436` and API port `8001` to avoid common local conflicts. The API container reaches PostgreSQL using Compose DNS (`db:5432`); host-side database tools use `127.0.0.1:5436`. Configure `DATABASE_URL` with `db:5432` in `.env` for Compose. If running Uvicorn directly on Windows, change it to `127.0.0.1:5436`. Never stop unrelated containers to free ports.
 
