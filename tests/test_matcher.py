@@ -24,9 +24,17 @@ def test_stub_has_low_confidence_and_lookalike_scenarios() -> None:
     low = matcher.find_matches({"record_id": "SYN_QUERY_LOW"}, 5)
     lookalikes = matcher.find_matches({"record_id": "SYN_QUERY_LOOKALIKE"}, 5)
 
-    assert low[0]["band"] == "low_confidence"
+    assert low[0]["score"] == 0.36
     assert len(lookalikes) == 2
     assert all(item["features"]["dob_match"] is False for item in lookalikes)
+
+
+def test_stub_has_high_score_conflicting_identifier_scenario() -> None:
+    result = StubMatcher().find_matches({"record_id": "SYN_QUERY_CONFLICT"}, 5)
+
+    assert len(result) == 1
+    assert result[0]["score"] == 0.98
+    assert result[0]["features"]["identifier_conflict"] is True
 
 
 def test_stub_supports_minimal_query_and_no_candidates() -> None:

@@ -4,11 +4,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import ClassVar, Literal, Protocol
 
-from api.schemas import MatchCandidate
+from api.schemas import CandidateEvidence
 
 MatcherMode = Literal["stub", "ml"]
 PatientInput = Mapping[str, object]
-CandidateOutput = MatchCandidate | Mapping[str, object]
+CandidateOutput = CandidateEvidence | Mapping[str, object]
 
 
 class MatchingEngineUnavailable(RuntimeError):
@@ -48,7 +48,6 @@ class StubMatcher:
             {
                 "record_id": "SYN_REC_001",
                 "score": 0.97,
-                "band": "auto_match",
                 "features": {
                     "name_similarity": 0.98,
                     "dob_match": True,
@@ -60,13 +59,11 @@ class StubMatcher:
             {
                 "record_id": "SYN_REC_010",
                 "score": 0.84,
-                "band": "review",
                 "features": {"name_similarity": 0.91, "dob_match": True},
             },
             {
                 "record_id": "SYN_REC_011",
                 "score": 0.82,
-                "band": "review",
                 "features": {"name_similarity": 0.90, "dob_match": True},
             },
         ),
@@ -74,8 +71,18 @@ class StubMatcher:
             {
                 "record_id": "SYN_REC_020",
                 "score": 0.36,
-                "band": "low_confidence",
-                "features": {"name_similarity": 0.52, "dob_match": False},
+                "features": {"name_similarity": 0.52},
+            },
+        ),
+        "SYN_QUERY_CONFLICT": (
+            {
+                "record_id": "SYN_REC_050",
+                "score": 0.98,
+                "features": {
+                    "name_exact_match": True,
+                    "dob_match": True,
+                    "identifier_conflict": True,
+                },
             },
         ),
         # Synthetic lookalikes such as "Mira Patel" and "Mira Patil" belong
@@ -84,13 +91,11 @@ class StubMatcher:
             {
                 "record_id": "SYN_REC_030",
                 "score": 0.78,
-                "band": "review",
                 "features": {"name_similarity": 0.96, "dob_match": False},
             },
             {
                 "record_id": "SYN_REC_031",
                 "score": 0.72,
-                "band": "review",
                 "features": {"name_similarity": 0.94, "dob_match": False},
             },
         ),
@@ -100,8 +105,7 @@ class StubMatcher:
             {
                 "record_id": "SYN_REC_040",
                 "score": 0.63,
-                "band": "review",
-                "features": {"name_similarity": 0.66, "dob_match": False},
+                "features": {"name_similarity": 0.66},
             },
         ),
         "SYN_QUERY_NONE": (),

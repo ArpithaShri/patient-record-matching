@@ -12,7 +12,8 @@ from api.dependencies import (
     get_settings_dependency,
 )
 from api.main import app
-from api.schemas import MatchCandidate
+from api.schemas import CandidateEvidence
+from api.services.reason_codes import ReasonCode
 
 
 class FakeDatabase:
@@ -183,6 +184,26 @@ def test_match_returns_stub_fixture_with_explicit_mode(client: TestClient) -> No
                     "dob_match": True,
                     "phone_match": True,
                 },
+                "reasons": [
+                    {
+                        "code": "NAME_HIGH_SIMILARITY",
+                        "message": "Patient names are highly similar.",
+                        "category": "positive",
+                    },
+                    {
+                        "code": "DOB_EXACT_MATCH",
+                        "message": "Dates of birth are identical.",
+                        "category": "positive",
+                    },
+                    {
+                        "code": "PHONE_EXACT_MATCH",
+                        "message": "Phone numbers match.",
+                        "category": "positive",
+                    },
+                ],
+                "requires_review": False,
+                "safety_flags": [],
+                "recommended_action": "auto_match_eligible",
             }
         ],
     }
@@ -194,6 +215,8 @@ def test_match_returns_ambiguous_and_no_match_fixtures(client: TestClient) -> No
 
     assert ambiguous.status_code == 200
     assert ambiguous.json()["total_matches"] == 2
+    assert ambiguous.json()["matches"][0]["band"] == "review"
+    assert ambiguous.json()["matches"][0]["recommended_action"] == "manual_review"
     assert (
         ambiguous.json()["matches"][0]["score"]
         > ambiguous.json()["matches"][1]["score"]
@@ -201,6 +224,29 @@ def test_match_returns_ambiguous_and_no_match_fixtures(client: TestClient) -> No
     assert none.status_code == 200
     assert none.json()["total_matches"] == 0
     assert none.json()["matches"] == []
+
+
+def test_match_returns_low_confidence_band(client: TestClient) -> None:
+    response = client.post("/match", json={"record_id": "SYN_QUERY_LOW"})
+
+    assert response.status_code == 200
+    candidate = response.json()["matches"][0]
+    assert candidate["score"] == 0.36
+    assert candidate["band"] == "no_match"
+    assert candidate["recommended_action"] == "no_match"
+
+
+def test_conflicting_stub_candidate_keeps_score_but_requires_review(
+    client: TestClient,
+) -> None:
+    response = client.post("/match", json={"record_id": "SYN_QUERY_CONFLICT"})
+
+    assert response.status_code == 200
+    candidate = response.json()["matches"][0]
+    assert candidate["score"] == 0.98
+    assert candidate["band"] == "auto_match"
+    assert candidate["requires_review"] is True
+    assert candidate["recommended_action"] == "manual_review"
 
 
 @pytest.mark.parametrize(
@@ -234,7 +280,7 @@ def test_match_accepts_missing_optional_fields(client: TestClient) -> None:
 
 def test_match_preserves_phone_and_postal_leading_zeroes(client: TestClient) -> None:
     matcher = FakeMatcher(
-        [{"record_id": "SYN_REC_040", "score": 0.63, "band": "review"}]
+        [{"record_id": "SYN_REC_040", "score": 0.63, "band": "no_match"}]
     )
     app.dependency_overrides[get_matcher_dependency] = lambda: matcher
     response = client.post(
@@ -258,7 +304,7 @@ def test_match_preserves_phone_and_postal_leading_zeroes(client: TestClient) -> 
 def test_match_sorts_candidates_and_enforces_limit(client: TestClient) -> None:
     matcher = FakeMatcher(
         [
-            {"record_id": "SYN_REC_002", "score": 0.5, "band": "review"},
+            {"record_id": "SYN_REC_002", "score": 0.5, "band": "no_match"},
             {"record_id": "SYN_REC_001", "score": 0.9, "band": "review"},
             {"record_id": "SYN_REC_003", "score": 0.7, "band": "review"},
         ]
@@ -273,6 +319,111 @@ def test_match_sorts_candidates_and_enforces_limit(client: TestClient) -> None:
         "SYN_REC_003",
     ]
     assert response.json()["total_matches"] == 2
+
+
+def test_match_computes_safety_review_for_high_score_conflict(
+    client: TestClient,
+) -> None:
+    matcher = FakeMatcher(
+        [
+            {
+                "record_id": "SYN_REC_CONFLICT",
+                "score": 0.97,
+                "features": {
+                    "name_exact_match": True,
+                    "dob_match": True,
+                    "identifier_conflict": True,
+                },
+            }
+        ]
+    )
+    app.dependency_overrides[get_matcher_dependency] = lambda: matcher
+
+    response = client.post("/match", json={"first_name": "Synthetic"})
+
+    assert response.status_code == 200
+    candidate = response.json()["matches"][0]
+    assert candidate["score"] == 0.97
+    assert candidate["band"] == "auto_match"
+    assert candidate["requires_review"] is True
+    assert candidate["recommended_action"] == "manual_review"
+    assert ReasonCode.CONFLICTING_IDENTIFIERS.value in candidate["safety_flags"]
+    assert ReasonCode.CONFLICTING_IDENTIFIERS.value in [
+        reason["code"] for reason in candidate["reasons"]
+    ]
+
+
+def test_high_score_without_supporting_features_requires_review(
+    client: TestClient,
+) -> None:
+    app.dependency_overrides[get_matcher_dependency] = lambda: FakeMatcher(
+        [{"record_id": "SYN_REC_NO_EVIDENCE", "score": 0.98, "features": {}}]
+    )
+
+    response = client.post("/match", json={"first_name": "Synthetic"})
+
+    assert response.status_code == 200
+    candidate = response.json()["matches"][0]
+    assert candidate["score"] == 0.98
+    assert candidate["band"] == "auto_match"
+    assert candidate["requires_review"] is True
+    assert candidate["recommended_action"] == "manual_review"
+    assert "INSUFFICIENT_INFORMATION" in candidate["safety_flags"]
+
+
+def test_null_features_are_unknown_not_a_confirmed_mismatch(client: TestClient) -> None:
+    app.dependency_overrides[get_matcher_dependency] = lambda: FakeMatcher(
+        [
+            {
+                "record_id": "SYN_REC_UNKNOWN_FEATURES",
+                "score": 0.80,
+                "features": {"dob_match": None, "phone_match": None},
+            }
+        ]
+    )
+
+    response = client.post("/match", json={"first_name": "Synthetic"})
+
+    assert response.status_code == 200
+    candidate = response.json()["matches"][0]
+    assert candidate["features"] == {"dob_match": None, "phone_match": None}
+    assert candidate["requires_review"] is True
+    assert [reason["code"] for reason in candidate["reasons"]] == [
+        "INSUFFICIENT_INFORMATION"
+    ]
+
+
+def test_match_uses_configured_score_thresholds(client: TestClient) -> None:
+    matcher = FakeMatcher(
+        [
+            {
+                "record_id": "SYN_REC_CUSTOM",
+                "score": 0.63,
+                "features": {"name_exact_match": True},
+            }
+        ]
+    )
+    app.dependency_overrides[get_matcher_dependency] = lambda: matcher
+    app.dependency_overrides[get_settings_dependency] = lambda: Settings(
+        review_threshold=0.60, auto_match_threshold=0.90
+    )
+
+    response = client.post("/match", json={"first_name": "Synthetic"})
+
+    assert response.status_code == 200
+    assert response.json()["matches"][0]["band"] == "review"
+
+
+def test_match_rejects_matcher_band_that_disagrees_with_thresholds(
+    client: TestClient,
+) -> None:
+    app.dependency_overrides[get_matcher_dependency] = lambda: FakeMatcher(
+        [{"record_id": "SYN_REC_BAD_BAND", "score": 0.97, "band": "review"}]
+    )
+
+    response = client.post("/match", json={"first_name": "Synthetic"})
+
+    assert response.status_code == 500
 
 
 @pytest.mark.parametrize(
@@ -334,7 +485,7 @@ def test_matcher_dependency_can_be_overridden_with_fake_real_matcher(
 
 def test_candidate_schema_rejects_non_finite_feature_values() -> None:
     with pytest.raises(ValueError):
-        MatchCandidate.model_validate(
+        CandidateEvidence.model_validate(
             {
                 "record_id": "SYN_REC_001",
                 "score": 0.8,

@@ -1,7 +1,6 @@
 """Request and response schemas for the API."""
 
 from datetime import UTC, date, datetime
-from math import isfinite
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -13,6 +12,10 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
+
+from api.services.reason_codes import Reason, ReasonCode, RecommendedAction
+from api.services.score_bands import DecisionBand
 
 
 class HealthResponse(BaseModel):
@@ -101,23 +104,50 @@ class MatchRequest(BaseModel):
 
 
 class MatchCandidate(BaseModel):
-    """A candidate record with a provisional, explainable feature payload."""
+    """Enriched candidate with raw score band and safety-adjusted recommendation."""
 
     model_config = ConfigDict(extra="forbid")
 
     record_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     score: Annotated[FiniteFloat, Field(ge=0, le=1)]
-    band: str = Field(min_length=1, max_length=32)
-    features: dict[str, bool | FiniteFloat] = Field(default_factory=dict)
+    band: DecisionBand
+    features: dict[str, bool | FiniteFloat | str | list[str] | None] = Field(
+        default_factory=dict
+    )
+    reasons: list[Reason]
+    requires_review: bool
+    safety_flags: list[ReasonCode]
+    recommended_action: RecommendedAction
 
-    @field_validator("features")
+    @field_validator("score", mode="before")
     @classmethod
-    def require_finite_feature_numbers(
-        cls, value: dict[str, bool | FiniteFloat]
-    ) -> dict[str, bool | FiniteFloat]:
-        for feature_value in value.values():
-            if isinstance(feature_value, float) and not isfinite(feature_value):
-                raise ValueError("feature values must be finite")
+    def reject_boolean_scores(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise PydanticCustomError(
+                "boolean_score", "score must be numeric, not a boolean"
+            )
+        return value
+
+
+class CandidateEvidence(BaseModel):
+    """Untrusted matcher output before threshold and safety enrichment."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    record_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    score: Annotated[FiniteFloat, Field(ge=0, le=1)]
+    band: DecisionBand | None = None
+    features: dict[str, bool | FiniteFloat | str | list[str] | None] = Field(
+        default_factory=dict
+    )
+
+    @field_validator("score", mode="before")
+    @classmethod
+    def reject_boolean_scores(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise PydanticCustomError(
+                "boolean_score", "score must be numeric, not a boolean"
+            )
         return value
 
 
@@ -141,4 +171,13 @@ class MatchResponse(BaseModel):
         ids = [candidate.record_id for candidate in self.matches]
         if len(ids) != len(set(ids)):
             raise ValueError("candidate record_id values must be unique")
+        for candidate in self.matches:
+            if candidate.requires_review != (
+                candidate.recommended_action is RecommendedAction.MANUAL_REVIEW
+            ):
+                raise ValueError("requires_review must match recommended_action")
+            if candidate.safety_flags and not candidate.requires_review:
+                raise ValueError("safety flags require manual review")
+            if candidate.band is DecisionBand.REVIEW and not candidate.requires_review:
+                raise ValueError("review band requires manual review")
         return self
