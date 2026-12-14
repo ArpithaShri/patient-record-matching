@@ -1,0 +1,175 @@
+# Track E - Synthetic Patient Record Matching Dataset Configuration
+# Single source of truth for deterministic, reproducible data generation.
+
+master_seed: 20260401
+locale: "en_US"
+
+paths:
+  dataset_dir: "dataset"
+  internal_dir: "dataset/_internal"
+  extensions_dir: "dataset/extensions"
+  splits_dir: "dataset/splits"
+  docs_dir: "docs"
+
+base_dataset:
+  total_records: 200000
+  sources:
+    source_a:
+      name: "Hospital A"
+      prefix: "HOSP_A"
+      target_records: 50000
+      filename: "source_a.csv"
+    source_b:
+      name: "Clinic B"
+      prefix: "CLIN_B"
+      target_records: 50000
+      filename: "source_b.csv"
+    source_c:
+      name: "Laboratory C"
+      prefix: "LAB_C"
+      target_records: 50000
+      filename: "source_c.csv"
+    source_d:
+      name: "Pharmacy D"
+      prefix: "PHRM_D"
+      target_records: 50000
+      filename: "source_d.csv"
+
+  # 35,000 shared identities (103,250 records) + 96,750 singletons = 131,750 identities (200,000 records)
+  patient_groups:
+    group_a:
+      patients: 10500
+      sources_per_patient: 2
+    group_b:
+      patients: 15750
+      sources_per_patient: 3
+    group_c:
+      patients: 8750
+      sources_per_patient: 4
+    singleton:
+      patients: 96750
+      sources_per_patient: 1
+
+  record_date_range:
+    start: "2022-01-01"
+    end: "2025-12-31"
+
+# Difficult non-matching cases embedded INSIDE the 131,750 master pool
+# Relationships are tracked separately (household_id, twin_pair_id, lookalike_pair_id)
+# so overlapping groups (e.g., twins inside a family household) never inflate patient counts.
+hard_negatives:
+  households_with_twins: 1000        # Each has 1-2 parents + 2 twins + 0-1 sibling
+  standalone_twin_pairs: 500         # Twin pairs without extra household parents
+  family_households_no_twins: 1800   # Non-twin family households (2-4 members)
+  lookalike_pairs: 2000              # Unrelated people with similar name + same/near DOB
+  shared_family_phone_prob: 0.72
+  shared_family_email_prob: 0.42
+  shared_family_insurance_prefix_prob: 0.65
+  alt_address_prob: 0.30
+  alt_phone_prob: 0.25
+
+# Non-uniform noise assigned PER SOURCE RECORD (not per patient)
+noise:
+  tier_probabilities:
+    clean: 0.45
+    moderate: 0.38
+    heavy: 0.17
+
+  tiers:
+    clean:
+      name_typo_prob: 0.0
+      name_swap_prob: 0.0
+      nickname_or_abbrev_prob: 0.0
+      dob_format_drift_prob: 0.0
+      dob_entry_error_prob: 0.0
+      phone_format_drift_prob: 0.0
+      phone_typo_or_alt_prob: 0.0
+      address_old_or_modified_prob: 0.0
+      insurance_inconsistent_prob: 0.0
+      missing_field_probs:
+        phone_number: 0.0
+        address: 0.0
+        insurance_member_number: 0.0
+        gender: 0.0
+        date_of_birth: 0.0
+
+    moderate:
+      name_typo_prob: 0.18
+      name_swap_prob: 0.05
+      nickname_or_abbrev_prob: 0.24
+      dob_format_drift_prob: 0.16
+      dob_entry_error_prob: 0.06
+      phone_format_drift_prob: 0.20
+      phone_typo_or_alt_prob: 0.18
+      address_old_or_modified_prob: 0.28
+      insurance_inconsistent_prob: 0.24
+      missing_field_probs:
+        phone_number: 0.08
+        address: 0.06
+        insurance_member_number: 0.10
+        gender: 0.04
+        date_of_birth: 0.01
+
+    heavy:
+      name_typo_prob: 0.45
+      name_swap_prob: 0.24
+      nickname_or_abbrev_prob: 0.38
+      dob_format_drift_prob: 0.35
+      dob_entry_error_prob: 0.28
+      phone_format_drift_prob: 0.35
+      phone_typo_or_alt_prob: 0.38
+      address_old_or_modified_prob: 0.55
+      insurance_inconsistent_prob: 0.50
+      missing_field_probs:
+        phone_number: 0.22
+        address: 0.18
+        insurance_member_number: 0.25
+        gender: 0.14
+        date_of_birth: 0.05
+
+# Entity- and relationship-cluster-aware stratified evaluation split
+evaluation_split:
+  seed: 20260499
+  dev_fraction: 0.10        # ~20,000 records
+  test_fraction: 0.20       # ~40,000 records (sealed ground truth)
+  dev_pairs:
+    max_positive_pairs: 20000
+    max_hard_negative_pairs: 10000
+    random_negative_pairs: 15000
+
+# Stage 6: Kickoff extensions (separate from the baseline 200K 4-source dataset)
+# Combined dataset size: 200,000 + 20,000 + 10,000 = 230,000 records
+kickoff_extensions:
+  source_e:
+    name: "Telehealth E"
+    prefix: "TELE_E"
+    filename: "source_e.csv"
+    total_records: 20000
+    existing_patient_ratio: 0.70
+    record_date_range:
+      start: "2023-01-01"
+      end: "2025-12-31"
+    email_missing_prob_by_tier:
+      clean: 0.08
+      moderate: 0.18
+      heavy: 0.35
+    email_typo_prob_by_tier:
+      clean: 0.0
+      moderate: 0.12
+      heavy: 0.30
+
+  late_batch:
+    filename: "late_batch.csv"
+    total_records: 10000
+    existing_patient_ratio: 0.75
+    record_date_range:
+      start: "2026-01-01"
+      end: "2026-06-30"
+    source_weights:
+      source_a: 0.22
+      source_b: 0.22
+      source_c: 0.22
+      source_d: 0.22
+      source_e: 0.12
+    temporal_address_drift_prob: 0.25
+    temporal_phone_drift_prob: 0.20

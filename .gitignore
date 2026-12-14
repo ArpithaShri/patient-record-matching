@@ -1,0 +1,23 @@
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Excluded local documentation
+AI_USAGE.md
+
+# Generated synthetic datasets, splits & sealed test ground truth (regenerate locally via scripts/)
+dataset/
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
