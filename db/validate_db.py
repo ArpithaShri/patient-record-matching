@@ -76,7 +76,7 @@ def _verify_role_attributes_and_memberships(
         )
 
 
-def _verify_live_rbac(cfg: DBConfig) -> dict[str, Any]:
+def _verify_live_rbac(cfg: DBConfig, expected_gt_count: int, expected_sealed_count: int) -> dict[str, Any]:
     """Open live connections as matcher & evaluator roles to prove RBAC enforcement."""
     # 1. Matcher role tests
     denied_targets = [
@@ -115,11 +115,15 @@ def _verify_live_rbac(cfg: DBConfig) -> dict[str, Any]:
         with conn_e.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM eval.ground_truth_mappings;")
             eval_gt_count = int(cur.fetchone()[0])
-            assert eval_gt_count == 230_000, f"Evaluator saw {eval_gt_count} GT rows != 230,000"
+            assert eval_gt_count == expected_gt_count, (
+                f"Evaluator saw {eval_gt_count} GT rows != expected {expected_gt_count}"
+            )
 
             cur.execute("SELECT COUNT(*) FROM eval.v_sealed_test_ground_truth;")
             eval_sealed_count = int(cur.fetchone()[0])
-            assert eval_sealed_count == 40_011, f"Evaluator saw {eval_sealed_count} sealed rows != 40,011"
+            assert eval_sealed_count == expected_sealed_count, (
+                f"Evaluator saw {eval_sealed_count} sealed rows != expected {expected_sealed_count}"
+            )
 
             # Confirm evaluator cannot mutate eval tables
             try:
@@ -176,37 +180,78 @@ def validate_database(cfg: DBConfig | None = None) -> dict[str, Any]:
             late_batch_count = int(cur.fetchone()[0])
             assert late_batch_count == 10_000, f"late_batch={late_batch_count}, expected 10,000"
 
-            # 2. Master identities & ground truth bijection
+            # 2. Detect full vs team (unsealed) mode from sealed test ground truth presence
+            cur.execute("SELECT COUNT(*) FROM eval.v_sealed_test_ground_truth;")
+            sealed_count = int(cur.fetchone()[0])
+            db_mode = "full" if sealed_count > 0 else "team_unsealed"
+
             cur.execute("SELECT origin_batch, COUNT(*) FROM eval.master_patients GROUP BY origin_batch;")
             master_by_origin = {k: int(v) for k, v in cur.fetchall()}
-            assert master_by_origin == {"baseline": 131_750, "extension": 8_500}, (
-                f"Unexpected master_patients counts: {master_by_origin}"
-            )
 
             cur.execute("SELECT COUNT(*) FROM eval.ground_truth_mappings;")
             gt_count = int(cur.fetchone()[0])
-            assert gt_count == 230_000, f"ground_truth_mappings={gt_count}, expected 230,000"
 
-            # 3. Exact baseline overlap counts
-            cur.execute(
-                """
-                SELECT app_count, COUNT(*)
-                FROM (
-                    SELECT master_patient_id, COUNT(*) AS app_count
+            overlap_dist: dict[int, int] = {}
+            if db_mode == "full":
+                assert sealed_count == 40_011, f"Sealed test count={sealed_count}, expected 40,011"
+                assert master_by_origin == {"baseline": 131_750, "extension": 8_500}, (
+                    f"Unexpected master_patients counts in full mode: {master_by_origin}"
+                )
+                assert gt_count == 230_000, f"ground_truth_mappings={gt_count}, expected 230,000"
+
+                # Exact baseline overlap counts
+                cur.execute(
+                    """
+                    SELECT app_count, COUNT(*)
+                    FROM (
+                        SELECT master_patient_id, COUNT(*) AS app_count
+                        FROM eval.ground_truth_mappings
+                        WHERE batch_id = 'baseline_4source'
+                        GROUP BY master_patient_id
+                    ) sub
+                    GROUP BY app_count
+                    ORDER BY app_count;
+                    """
+                )
+                overlap_dist = {int(k): int(v) for k, v in cur.fetchall()}
+                assert overlap_dist == {1: 96_750, 2: 10_500, 3: 15_750, 4: 8_750}, (
+                    f"Unexpected baseline overlap distribution: {overlap_dist}"
+                )
+            else:
+                # Team / Unsealed Mode: ZERO sealed test labels AND ZERO extension GT in eval tables
+                assert sealed_count == 0, f"Team mode must have 0 sealed test rows, found {sealed_count}"
+                assert master_by_origin == {"unsealed_stub": 105_404}, (
+                    f"Team mode must contain ONLY non-sealed train+dev unsealed_stub IDs (105,404), got {master_by_origin}"
+                )
+                # 139,978 train + 20,011 dev = 159,989 (zero sealed test, zero extension GT)
+                assert gt_count == 159_989, (
+                    f"Team mode ground_truth_mappings={gt_count}, expected 159,989 (train + dev only)"
+                )
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
                     FROM eval.ground_truth_mappings
-                    WHERE batch_id = 'baseline_4source'
-                    GROUP BY master_patient_id
-                ) sub
-                GROUP BY app_count
-                ORDER BY app_count;
-                """
-            )
-            overlap_dist = {int(k): int(v) for k, v in cur.fetchall()}
-            assert overlap_dist == {1: 96_750, 2: 10_500, 3: 15_750, 4: 8_750}, (
-                f"Unexpected baseline overlap distribution: {overlap_dist}"
-            )
+                    WHERE batch_id <> 'baseline_4source' OR split_name = 'test' OR is_sealed = TRUE;
+                    """
+                )
+                leaked_gt = int(cur.fetchone()[0])
+                assert leaked_gt == 0, (
+                    f"SEALED/EXT LEAKAGE: found {leaked_gt} sealed or extension GT rows in Team Mode!"
+                )
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM eval.ground_truth_mappings g
+                    JOIN matching.split_records s ON s.source_record_id = g.source_record_id
+                    WHERE s.split_name = 'test';
+                    """
+                )
+                test_gt_leaked = int(cur.fetchone()[0])
+                assert test_gt_leaked == 0, (
+                    f"SEALED LEAKAGE: found {test_gt_leaked} test records in eval.ground_truth_mappings!"
+                )
 
-            # 4. Baseline-only split scope, sealed test count, zero entity & cluster leakage
+            # 4. Baseline-only split scope, zero entity & cluster leakage
             cur.execute("SELECT split_name, COUNT(*) FROM matching.split_records GROUP BY split_name;")
             split_counts = {k: int(v) for k, v in cur.fetchall()}
             assert split_counts == {"train": 139_978, "dev": 20_011, "test": 40_011}, (
@@ -225,10 +270,6 @@ def validate_database(cfg: DBConfig | None = None) -> dict[str, Any]:
             ext_in_splits = int(cur.fetchone()[0])
             assert ext_in_splits == 0, f"Found {ext_in_splits} extension records inside baseline split_records!"
 
-            cur.execute("SELECT COUNT(*) FROM eval.v_sealed_test_ground_truth;")
-            sealed_count = int(cur.fetchone()[0])
-            assert sealed_count == 40_011, f"Sealed test count={sealed_count}, expected 40,011"
-
             # Zero entity leakage across splits
             cur.execute(
                 """
@@ -245,7 +286,7 @@ def validate_database(cfg: DBConfig | None = None) -> dict[str, Any]:
             entity_leaks = int(cur.fetchone()[0])
             assert entity_leaks == 0, f"ENTITY LEAKAGE: {entity_leaks} master_patient_ids span multiple splits!"
 
-            # Zero cluster leakage across splits
+            # Zero cluster leakage across splits (when cluster_id is populated in full mode)
             cur.execute(
                 """
                 SELECT COUNT(*)
@@ -254,6 +295,7 @@ def validate_database(cfg: DBConfig | None = None) -> dict[str, Any]:
                     FROM eval.ground_truth_mappings g
                     JOIN eval.master_patients m ON m.master_patient_id = g.master_patient_id
                     WHERE g.split_name IS NOT NULL
+                      AND m.cluster_id IS NOT NULL
                     GROUP BY m.cluster_id
                     HAVING COUNT(DISTINCT g.split_name) > 1
                 ) leaked;
@@ -333,10 +375,13 @@ def validate_database(cfg: DBConfig | None = None) -> dict[str, Any]:
         conn.close()
 
     # 9. Live RBAC connection verification
-    rbac_report = _verify_live_rbac(c)
+    rbac_report = _verify_live_rbac(
+        c, expected_gt_count=gt_count, expected_sealed_count=sealed_count
+    )
 
     report = {
         "database": c.database,
+        "mode": db_mode,
         "total_source_records": total_records,
         "baseline_by_source": base_by_source,
         "source_e_records": source_e_count,

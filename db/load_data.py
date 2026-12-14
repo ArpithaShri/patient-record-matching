@@ -270,14 +270,76 @@ GT_COLUMNS = [
 ]
 
 
+def _make_stub_master_rows(pids: Iterable[str]) -> list[tuple[Any, ...]]:
+    """Build minimal `unsealed_stub` eval.master_patients rows for Team / Unsealed Mode
+    when dataset/master_patients.csv is excluded from Git.
+    """
+    return [
+        (
+            pid,
+            "unsealed_stub",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            False,
+            False,
+            None,
+        )
+        for pid in sorted(set(pids))
+    ]
+
+
+def resolve_load_mode(dataset_dir: Path, mode: str = "auto") -> str:
+    """Resolve 'full' vs 'team' (unsealed) loading mode based on available local CSVs."""
+    has_full_files = (
+        (dataset_dir / "master_patients.csv").exists()
+        and (dataset_dir / "ground_truth.csv").exists()
+        and (dataset_dir / "extensions" / "extension_master_patients.csv").exists()
+        and (dataset_dir / "extensions" / "ground_truth_source_e.csv").exists()
+        and (dataset_dir / "extensions" / "ground_truth_late_batch.csv").exists()
+    )
+    if mode == "full":
+        if not has_full_files:
+            raise FileNotFoundError(
+                f"Full load mode requires master_patients.csv, ground_truth.csv, and dataset/extensions/* "
+                f"under '{dataset_dir}'. Use '--mode team' (or '--mode auto') to load without sealed or extension ground truth."
+            )
+        return "full"
+    if mode == "team":
+        return "team"
+    if mode == "auto":
+        return "full" if has_full_files else "team"
+    raise ValueError(f"Unsupported load mode: {mode!r}")
+
+
 def load_baseline_stage(
     conn: psycopg2.extensions.connection,
     dataset_dir: Path = DATASET_DIR,
     verify_existing: bool = True,
+    mode: str = "auto",
 ) -> dict[str, Any]:
-    """Atomically load the baseline 200K four-source dataset, baseline master identities,
-    baseline train/dev/test splits, baseline ground truth, and dev_pairs.
+    """Atomically load the baseline 200K four-source dataset, baseline train/dev/test splits,
+    and evaluation tables:
+      - full mode: loads full master_patients.csv (131,750) + full ground_truth.csv (200,000 incl. sealed test)
+      - team mode: loads train + dev ground truth ONLY (159,989 rows, ZERO sealed test labels)
+                   with minimal `unsealed_stub` master IDs to preserve FK integrity.
     """
+    resolved_mode = resolve_load_mode(dataset_dir, mode)
     batch_id = "baseline_4source"
     base_sources = [
         ("source_a", "source_a.csv"),
@@ -285,9 +347,6 @@ def load_baseline_stage(
         ("source_c", "source_c.csv"),
         ("source_d", "source_d.csv"),
     ]
-
-    master_df = pd.read_csv(dataset_dir / "master_patients.csv", dtype=str, keep_default_na=False)
-    gt_df = pd.read_csv(dataset_dir / "ground_truth.csv", dtype=str, keep_default_na=False)
 
     # Read baseline split membership from split record CSVs (model-facing)
     split_map: dict[str, str] = {}
@@ -328,16 +387,33 @@ def load_baseline_stage(
         )
 
     split_rows = [(rid, sname) for rid, sname in sorted(split_map.items())]
-    gt_rows = [
-        (
-            rec["source_record_id"],
-            rec["master_patient_id"],
-            batch_id,
-            split_map[rec["source_record_id"]],
-            split_map[rec["source_record_id"]] == "test",
-        )
-        for rec in gt_df.to_dict(orient="records")
-    ]
+
+    if resolved_mode == "full":
+        master_df = pd.read_csv(dataset_dir / "master_patients.csv", dtype=str, keep_default_na=False)
+        gt_df = pd.read_csv(dataset_dir / "ground_truth.csv", dtype=str, keep_default_na=False)
+        master_rows = _prepare_master_rows(master_df, origin_batch="baseline")
+        gt_rows = [
+            (
+                rec["source_record_id"],
+                rec["master_patient_id"],
+                batch_id,
+                split_map[rec["source_record_id"]],
+                split_map[rec["source_record_id"]] == "test",
+            )
+            for rec in gt_df.to_dict(orient="records")
+        ]
+    else:
+        # Team / Unsealed Mode: load train + dev ground truth ONLY (zero sealed test labels)
+        train_gt = pd.read_csv(dataset_dir / "splits" / "train" / "ground_truth.csv", dtype=str, keep_default_na=False)
+        dev_gt = pd.read_csv(dataset_dir / "splits" / "dev" / "ground_truth.csv", dtype=str, keep_default_na=False)
+        gt_rows = [
+            (rec["source_record_id"], rec["master_patient_id"], batch_id, "train", False)
+            for rec in train_gt.to_dict(orient="records")
+        ] + [
+            (rec["source_record_id"], rec["master_patient_id"], batch_id, "dev", False)
+            for rec in dev_gt.to_dict(orient="records")
+        ]
+        master_rows = _make_stub_master_rows(r[1] for r in gt_rows)
 
     dev_pairs_df = pd.read_csv(dataset_dir / "splits" / "dev" / "dev_pairs.csv", dtype=str, keep_default_na=False)
     pair_rows: list[tuple[Any, ...]] = []
@@ -354,7 +430,10 @@ def load_baseline_stage(
                 batch_id=batch_id,
                 batch_type="baseline",
                 expected_records=len(source_rows),
-                notes="Baseline 4-source dataset (Hospital A, Clinic B, Laboratory C, Pharmacy D) with train/dev/sealed-test splits.",
+                notes=(
+                    "Baseline 4-source dataset (Hospital A, Clinic B, Laboratory C, Pharmacy D) "
+                    f"loaded in {resolved_mode} mode."
+                ),
             )
 
             m_stats = _stage_verify_and_merge(
@@ -365,7 +444,7 @@ def load_baseline_stage(
                 columns=MASTER_COLUMNS,
                 key_columns=["master_patient_id"],
                 compare_columns=[c for c in MASTER_COLUMNS if c != "master_patient_id"],
-                rows=_prepare_master_rows(master_df, origin_batch="baseline"),
+                rows=master_rows,
                 verify_existing=verify_existing,
             )
 
@@ -425,6 +504,7 @@ def load_baseline_stage(
 
     summary = {
         "stage": "baseline",
+        "mode": resolved_mode,
         "master_patients": m_stats,
         "source_records": s_stats,
         "split_records": sp_stats,
@@ -433,7 +513,8 @@ def load_baseline_stage(
         "batch_actual_records": actual,
     }
     print(
-        f"[load_data] baseline   : records staged={s_stats[0]:,} inserted={s_stats[1]:,} verified_existing={s_stats[2]:,} | "
+        f"[load_data] baseline ({resolved_mode:4s}): records staged={s_stats[0]:,} inserted={s_stats[1]:,} "
+        f"verified_existing={s_stats[2]:,} | gt staged={gt_stats[0]:,} inserted={gt_stats[1]:,} | "
         f"dev_pairs inserted={dp_stats[1]:,} verified={dp_stats[2]:,}"
     )
     return summary
@@ -443,19 +524,35 @@ def load_source_e_stage(
     conn: psycopg2.extensions.connection,
     dataset_dir: Path = DATASET_DIR,
     verify_existing: bool = True,
+    mode: str = "auto",
 ) -> dict[str, Any]:
-    """Atomically load Source E (Telehealth E, 20K records) and its extension ground truth.
+    """Atomically load Source E (Telehealth E, 20K records).
+    - full mode: also loads extension_master_patients.csv and ground_truth_source_e.csv.
+    - team mode: skips extension master-patient & ground-truth files completely so no
+                 indirect sealed-test patient IDs are ever loaded.
     Remains outside baseline train/dev/test splits (split_name IS NULL).
     """
+    resolved_mode = resolve_load_mode(dataset_dir, mode)
     batch_id = "extension_source_e"
     se_df = pd.read_csv(dataset_dir / "source_e.csv", dtype=str, keep_default_na=False)
-    gt_e_df = pd.read_csv(dataset_dir / "extensions" / "ground_truth_source_e.csv", dtype=str, keep_default_na=False)
-    ext_master_df = pd.read_csv(
-        dataset_dir / "extensions" / "extension_master_patients.csv", dtype=str, keep_default_na=False
-    )
 
-    needed_ext_pids = set(gt_e_df["master_patient_id"])
-    se_ext_master = ext_master_df[ext_master_df["master_patient_id"].isin(needed_ext_pids)]
+    load_ext_eval = resolved_mode == "full"
+    master_rows: list[tuple[Any, ...]] = []
+    gt_rows: list[tuple[Any, ...]] = []
+    if load_ext_eval:
+        gt_e_df = pd.read_csv(
+            dataset_dir / "extensions" / "ground_truth_source_e.csv", dtype=str, keep_default_na=False
+        )
+        ext_master_df = pd.read_csv(
+            dataset_dir / "extensions" / "extension_master_patients.csv", dtype=str, keep_default_na=False
+        )
+        needed_pids = set(gt_e_df["master_patient_id"])
+        se_ext_master = ext_master_df[ext_master_df["master_patient_id"].isin(needed_pids)]
+        master_rows = _prepare_master_rows(se_ext_master, origin_batch="extension")
+        gt_rows = [
+            (rec["source_record_id"], rec["master_patient_id"], batch_id, None, False)
+            for rec in gt_e_df.to_dict(orient="records")
+        ]
 
     source_rows: list[tuple[Any, ...]] = []
     for rec in se_df.to_dict(orient="records"):
@@ -480,11 +577,6 @@ def load_source_e_stage(
             )
         )
 
-    gt_rows = [
-        (rec["source_record_id"], rec["master_patient_id"], batch_id, None, False)
-        for rec in gt_e_df.to_dict(orient="records")
-    ]
-
     try:
         with conn.cursor() as cur:
             _upsert_batch_row(
@@ -492,20 +584,26 @@ def load_source_e_stage(
                 batch_id=batch_id,
                 batch_type="source_extension",
                 expected_records=len(source_rows),
-                notes="Kickoff extension: 5th source system (Telehealth E) with email_address; outside baseline splits.",
+                notes=(
+                    "Kickoff extension: 5th source system (Telehealth E) with email_address; "
+                    f"outside baseline splits ({resolved_mode} mode)."
+                ),
             )
 
-            m_stats = _stage_verify_and_merge(
-                cur,
-                schema="eval",
-                table="master_patients",
-                stage_name="stg_source_e_master",
-                columns=MASTER_COLUMNS,
-                key_columns=["master_patient_id"],
-                compare_columns=[c for c in MASTER_COLUMNS if c != "master_patient_id"],
-                rows=_prepare_master_rows(se_ext_master, origin_batch="extension"),
-                verify_existing=verify_existing,
-            )
+            m_stats = (0, 0, 0)
+            gt_stats = (0, 0, 0)
+            if load_ext_eval:
+                m_stats = _stage_verify_and_merge(
+                    cur,
+                    schema="eval",
+                    table="master_patients",
+                    stage_name="stg_source_e_master",
+                    columns=MASTER_COLUMNS,
+                    key_columns=["master_patient_id"],
+                    compare_columns=[c for c in MASTER_COLUMNS if c != "master_patient_id"],
+                    rows=master_rows,
+                    verify_existing=verify_existing,
+                )
 
             s_stats = _stage_verify_and_merge(
                 cur,
@@ -519,17 +617,18 @@ def load_source_e_stage(
                 verify_existing=verify_existing,
             )
 
-            gt_stats = _stage_verify_and_merge(
-                cur,
-                schema="eval",
-                table="ground_truth_mappings",
-                stage_name="stg_source_e_gt",
-                columns=GT_COLUMNS,
-                key_columns=["source_record_id"],
-                compare_columns=[c for c in GT_COLUMNS if c != "source_record_id"],
-                rows=gt_rows,
-                verify_existing=verify_existing,
-            )
+            if load_ext_eval:
+                gt_stats = _stage_verify_and_merge(
+                    cur,
+                    schema="eval",
+                    table="ground_truth_mappings",
+                    stage_name="stg_source_e_gt",
+                    columns=GT_COLUMNS,
+                    key_columns=["source_record_id"],
+                    compare_columns=[c for c in GT_COLUMNS if c != "source_record_id"],
+                    rows=gt_rows,
+                    verify_existing=verify_existing,
+                )
 
             actual = _refresh_batch_actual_count(cur, batch_id)
         conn.commit()
@@ -538,11 +637,12 @@ def load_source_e_stage(
         raise
 
     print(
-        f"[load_data] source_e   : records staged={s_stats[0]:,} inserted={s_stats[1]:,} verified_existing={s_stats[2]:,} | "
-        f"new_master inserted={m_stats[1]:,} verified={m_stats[2]:,}"
+        f"[load_data] source_e ({resolved_mode:4s}): records staged={s_stats[0]:,} inserted={s_stats[1]:,} "
+        f"verified_existing={s_stats[2]:,} | ext_gt={'loaded' if load_ext_eval else 'skipped (team mode)'}"
     )
     return {
         "stage": "source_e",
+        "mode": resolved_mode,
         "master_patients": m_stats,
         "source_records": s_stats,
         "ground_truth_mappings": gt_stats,
@@ -554,21 +654,35 @@ def load_late_batch_stage(
     conn: psycopg2.extensions.connection,
     dataset_dir: Path = DATASET_DIR,
     verify_existing: bool = True,
+    mode: str = "auto",
 ) -> dict[str, Any]:
-    """Atomically load late_batch.csv (10K 2026 records) and its extension ground truth.
+    """Atomically load late_batch.csv (10K 2026 records).
+    - full mode: also loads extension_master_patients.csv and ground_truth_late_batch.csv.
+    - team mode: skips extension master-patient & ground-truth files completely so no
+                 indirect sealed-test patient IDs are ever loaded.
     Appends incrementally without mutating baseline or Source E records.
     """
+    resolved_mode = resolve_load_mode(dataset_dir, mode)
     batch_id = "extension_late_batch"
     lb_df = pd.read_csv(dataset_dir / "late_batch.csv", dtype=str, keep_default_na=False)
-    gt_lb_df = pd.read_csv(
-        dataset_dir / "extensions" / "ground_truth_late_batch.csv", dtype=str, keep_default_na=False
-    )
-    ext_master_df = pd.read_csv(
-        dataset_dir / "extensions" / "extension_master_patients.csv", dtype=str, keep_default_na=False
-    )
 
-    needed_ext_pids = set(gt_lb_df["master_patient_id"])
-    lb_ext_master = ext_master_df[ext_master_df["master_patient_id"].isin(needed_ext_pids)]
+    load_ext_eval = resolved_mode == "full"
+    master_rows: list[tuple[Any, ...]] = []
+    gt_rows: list[tuple[Any, ...]] = []
+    if load_ext_eval:
+        gt_lb_df = pd.read_csv(
+            dataset_dir / "extensions" / "ground_truth_late_batch.csv", dtype=str, keep_default_na=False
+        )
+        ext_master_df = pd.read_csv(
+            dataset_dir / "extensions" / "extension_master_patients.csv", dtype=str, keep_default_na=False
+        )
+        needed_pids = set(gt_lb_df["master_patient_id"])
+        lb_ext_master = ext_master_df[ext_master_df["master_patient_id"].isin(needed_pids)]
+        master_rows = _prepare_master_rows(lb_ext_master, origin_batch="extension")
+        gt_rows = [
+            (rec["source_record_id"], rec["master_patient_id"], batch_id, None, False)
+            for rec in gt_lb_df.to_dict(orient="records")
+        ]
 
     source_rows: list[tuple[Any, ...]] = []
     for rec in lb_df.to_dict(orient="records"):
@@ -601,11 +715,6 @@ def load_late_batch_stage(
             )
         )
 
-    gt_rows = [
-        (rec["source_record_id"], rec["master_patient_id"], batch_id, None, False)
-        for rec in gt_lb_df.to_dict(orient="records")
-    ]
-
     try:
         with conn.cursor() as cur:
             _upsert_batch_row(
@@ -613,20 +722,26 @@ def load_late_batch_stage(
                 batch_id=batch_id,
                 batch_type="late_batch",
                 expected_records=len(source_rows),
-                notes="Kickoff extension: incremental 2026 late batch (existing + new patients); outside baseline splits.",
+                notes=(
+                    "Kickoff extension: incremental 2026 late batch (existing + new patients); "
+                    f"outside baseline splits ({resolved_mode} mode)."
+                ),
             )
 
-            m_stats = _stage_verify_and_merge(
-                cur,
-                schema="eval",
-                table="master_patients",
-                stage_name="stg_late_master",
-                columns=MASTER_COLUMNS,
-                key_columns=["master_patient_id"],
-                compare_columns=[c for c in MASTER_COLUMNS if c != "master_patient_id"],
-                rows=_prepare_master_rows(lb_ext_master, origin_batch="extension"),
-                verify_existing=verify_existing,
-            )
+            m_stats = (0, 0, 0)
+            gt_stats = (0, 0, 0)
+            if load_ext_eval:
+                m_stats = _stage_verify_and_merge(
+                    cur,
+                    schema="eval",
+                    table="master_patients",
+                    stage_name="stg_late_master",
+                    columns=MASTER_COLUMNS,
+                    key_columns=["master_patient_id"],
+                    compare_columns=[c for c in MASTER_COLUMNS if c != "master_patient_id"],
+                    rows=master_rows,
+                    verify_existing=verify_existing,
+                )
 
             s_stats = _stage_verify_and_merge(
                 cur,
@@ -640,17 +755,18 @@ def load_late_batch_stage(
                 verify_existing=verify_existing,
             )
 
-            gt_stats = _stage_verify_and_merge(
-                cur,
-                schema="eval",
-                table="ground_truth_mappings",
-                stage_name="stg_late_gt",
-                columns=GT_COLUMNS,
-                key_columns=["source_record_id"],
-                compare_columns=[c for c in GT_COLUMNS if c != "source_record_id"],
-                rows=gt_rows,
-                verify_existing=verify_existing,
-            )
+            if load_ext_eval:
+                gt_stats = _stage_verify_and_merge(
+                    cur,
+                    schema="eval",
+                    table="ground_truth_mappings",
+                    stage_name="stg_late_gt",
+                    columns=GT_COLUMNS,
+                    key_columns=["source_record_id"],
+                    compare_columns=[c for c in GT_COLUMNS if c != "source_record_id"],
+                    rows=gt_rows,
+                    verify_existing=verify_existing,
+                )
 
             actual = _refresh_batch_actual_count(cur, batch_id)
         conn.commit()
@@ -659,11 +775,12 @@ def load_late_batch_stage(
         raise
 
     print(
-        f"[load_data] late_batch : records staged={s_stats[0]:,} inserted={s_stats[1]:,} verified_existing={s_stats[2]:,} | "
-        f"new_master inserted={m_stats[1]:,} verified={m_stats[2]:,}"
+        f"[load_data] late_batch ({resolved_mode:4s}): records staged={s_stats[0]:,} inserted={s_stats[1]:,} "
+        f"verified_existing={s_stats[2]:,} | ext_gt={'loaded' if load_ext_eval else 'skipped (team mode)'}"
     )
     return {
         "stage": "late_batch",
+        "mode": resolved_mode,
         "master_patients": m_stats,
         "source_records": s_stats,
         "ground_truth_mappings": gt_stats,
@@ -675,18 +792,28 @@ def load_all(
     stage: str = "all",
     cfg: DBConfig | None = None,
     verify_existing: bool = True,
+    dataset_dir: Path = DATASET_DIR,
+    mode: str = "auto",
 ) -> dict[str, Any]:
     """Run one or all database loading stages."""
     c = cfg or get_db_config()
+    resolved_mode = resolve_load_mode(dataset_dir, mode)
+    print(f"[load_data] Resolved loading mode: '{resolved_mode}' (dataset_dir={dataset_dir})")
     conn = connect_admin(c)
     results: dict[str, Any] = {}
     try:
         if stage in ("all", "baseline"):
-            results["baseline"] = load_baseline_stage(conn, verify_existing=verify_existing)
+            results["baseline"] = load_baseline_stage(
+                conn, dataset_dir=dataset_dir, verify_existing=verify_existing, mode=resolved_mode
+            )
         if stage in ("all", "source_e"):
-            results["source_e"] = load_source_e_stage(conn, verify_existing=verify_existing)
+            results["source_e"] = load_source_e_stage(
+                conn, dataset_dir=dataset_dir, verify_existing=verify_existing, mode=resolved_mode
+            )
         if stage in ("all", "late_batch"):
-            results["late_batch"] = load_late_batch_stage(conn, verify_existing=verify_existing)
+            results["late_batch"] = load_late_batch_stage(
+                conn, dataset_dir=dataset_dir, verify_existing=verify_existing, mode=resolved_mode
+            )
     finally:
         conn.close()
     return results
@@ -703,12 +830,29 @@ def main() -> None:
         help="Loading stage to execute (default: all).",
     )
     parser.add_argument(
+        "--mode",
+        choices=["auto", "full", "team"],
+        default="auto",
+        help="Load mode: 'full' (includes sealed test GT), 'team' (unsealed train/dev GT only), or 'auto' (default).",
+    )
+    parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=DATASET_DIR,
+        help="Optional path to dataset directory (default: dataset/).",
+    )
+    parser.add_argument(
         "--skip-consistency-check",
         action="store_true",
-        help="Skip verifying that already-loaded rows match incoming CSV values on conflict.",
+        help="Skip verifying existing rows match incoming CSV values on conflict.",
     )
     args = parser.parse_args()
-    load_all(stage=args.stage, verify_existing=not args.skip_consistency_check)
+    load_all(
+        stage=args.stage,
+        verify_existing=not args.skip_consistency_check,
+        dataset_dir=args.dataset_dir,
+        mode=args.mode,
+    )
 
 
 if __name__ == "__main__":

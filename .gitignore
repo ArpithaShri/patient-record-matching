@@ -1,13 +1,24 @@
-# Environment secrets
+# Environment secrets & database credentials
 .env
 .env.*
 !.env.example
 
+# PostgreSQL dumps & backups
+*.dump
+*.pgdump
+*.backup
+*.sql.gz
+pg_dump*
+
 # Excluded local documentation
 AI_USAGE.md
 
-# Generated synthetic datasets, splits & sealed test ground truth (regenerate locally via scripts/)
-dataset/
+# Excluded sensitive / sealed ground truth, extension GT & internal generation scratch files
+dataset/ground_truth.csv
+dataset/master_patients.csv
+dataset/extensions/
+dataset/splits/test_sealed/ground_truth.csv
+dataset/_internal/
 
 # Python caches & artifacts
 __pycache__/
