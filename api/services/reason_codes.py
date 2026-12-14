@@ -23,6 +23,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
+from numbers import Real
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
@@ -37,8 +38,10 @@ class ReasonCode(StrEnum):
     DOB_EXACT_MATCH = "DOB_EXACT_MATCH"
     DOB_DAY_MONTH_SWAP = "DOB_DAY_MONTH_SWAP"
     PHONE_EXACT_MATCH = "PHONE_EXACT_MATCH"
+    PHONE_SUFFIX_MATCH = "PHONE_SUFFIX_MATCH"
     ADDRESS_HIGH_SIMILARITY = "ADDRESS_HIGH_SIMILARITY"
     INSURANCE_PARTIAL_MATCH = "INSURANCE_PARTIAL_MATCH"
+    INSURANCE_FULL_MATCH = "INSURANCE_FULL_MATCH"
     DOB_CONFLICT = "DOB_CONFLICT"
     NAME_CONFLICT = "NAME_CONFLICT"
     PHONE_CONFLICT = "PHONE_CONFLICT"
@@ -79,7 +82,7 @@ class SafetyAssessment:
 
 _REASON_DETAILS: dict[ReasonCode, tuple[str, ReasonCategory]] = {
     ReasonCode.NAME_EXACT_MATCH: (
-        "Patient names match exactly.",
+        "Patient names match exactly after normalization.",
         ReasonCategory.POSITIVE,
     ),
     ReasonCode.NAME_HIGH_SIMILARITY: (
@@ -95,16 +98,24 @@ _REASON_DETAILS: dict[ReasonCode, tuple[str, ReasonCategory]] = {
         ReasonCategory.POSITIVE,
     ),
     ReasonCode.DOB_DAY_MONTH_SWAP: (
-        "Dates of birth match after swapping day and month.",
+        "DOB values overlap under a day/month-swapped interpretation; verify them.",
         ReasonCategory.UNCERTAINTY,
     ),
     ReasonCode.PHONE_EXACT_MATCH: ("Phone numbers match.", ReasonCategory.POSITIVE),
+    ReasonCode.PHONE_SUFFIX_MATCH: (
+        "The final seven phone digits match; this is not a full phone match.",
+        ReasonCategory.UNCERTAINTY,
+    ),
     ReasonCode.ADDRESS_HIGH_SIMILARITY: (
         "Addresses are highly similar.",
         ReasonCategory.POSITIVE,
     ),
     ReasonCode.INSURANCE_PARTIAL_MATCH: (
-        "Visible portions of insurance identifiers match.",
+        "Visible portions of partial insurance identifiers match.",
+        ReasonCategory.UNCERTAINTY,
+    ),
+    ReasonCode.INSURANCE_FULL_MATCH: (
+        "Full insurance member identifiers match exactly.",
         ReasonCategory.POSITIVE,
     ),
     ReasonCode.DOB_CONFLICT: (
@@ -149,11 +160,25 @@ _CONFLICT_CODES = (
 
 
 def _is_true(features: Mapping[str, Any], key: str) -> bool:
-    return features.get(key) is True
+    value = features.get(key)
+    if isinstance(value, bool):
+        return value
+    return (
+        isinstance(value, Real)
+        and isfinite(float(value))
+        and float(value) == 1.0
+    )
 
 
 def _is_false(features: Mapping[str, Any], key: str) -> bool:
-    return features.get(key) is False
+    value = features.get(key)
+    if isinstance(value, bool):
+        return not value
+    return (
+        isinstance(value, Real)
+        and isfinite(float(value))
+        and float(value) == 0.0
+    )
 
 
 def _high_similarity(value: object) -> bool:
@@ -168,7 +193,7 @@ def _high_similarity(value: object) -> bool:
 
 def _positive_feature(features: Mapping[str, Any], key: str) -> bool:
     value = features.get(key)
-    if value is True:
+    if _is_true(features, key):
         return True
     return key in {"name_similarity", "address_similarity"} and _high_similarity(value)
 
@@ -206,6 +231,8 @@ def generate_reasons(features: Mapping[str, Any] | None) -> tuple[Reason, ...]:
 
     if _is_true(evidence, "phone_match"):
         codes.append(ReasonCode.PHONE_EXACT_MATCH)
+    if _is_true(evidence, "phone_suffix_match"):
+        codes.append(ReasonCode.PHONE_SUFFIX_MATCH)
     if _is_true(evidence, "phone_conflict") or _is_false(evidence, "phone_match"):
         codes.append(ReasonCode.PHONE_CONFLICT)
     if _is_true(evidence, "phone_missing"):
@@ -217,6 +244,8 @@ def generate_reasons(features: Mapping[str, Any] | None) -> tuple[Reason, ...]:
         codes.append(ReasonCode.ADDRESS_MISSING)
     if _is_true(evidence, "insurance_partial_match"):
         codes.append(ReasonCode.INSURANCE_PARTIAL_MATCH)
+    if _is_true(evidence, "insurance_full_match"):
+        codes.append(ReasonCode.INSURANCE_FULL_MATCH)
 
     if _is_true(evidence, "name_conflict"):
         codes.append(ReasonCode.NAME_CONFLICT)
@@ -239,6 +268,8 @@ def generate_reasons(features: Mapping[str, Any] | None) -> tuple[Reason, ...]:
         any(code in _CONFLICT_CODES for code in codes)
         or any(_REASON_DETAILS[code][1] is ReasonCategory.POSITIVE for code in codes)
         or ReasonCode.DOB_DAY_MONTH_SWAP in codes
+        or ReasonCode.PHONE_SUFFIX_MATCH in codes
+        or ReasonCode.INSURANCE_PARTIAL_MATCH in codes
     )
     if not meaningful_evidence:
         codes.append(ReasonCode.INSUFFICIENT_INFORMATION)
@@ -268,6 +299,8 @@ def assess_safety(
         ReasonCode.POSSIBLE_TWIN,
         ReasonCode.POSSIBLE_FAMILY_MEMBER,
         ReasonCode.DOB_DAY_MONTH_SWAP,
+        ReasonCode.PHONE_SUFFIX_MATCH,
+        ReasonCode.INSURANCE_PARTIAL_MATCH,
     ):
         if warning in reason_codes:
             flags.append(warning)

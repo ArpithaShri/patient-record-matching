@@ -116,3 +116,65 @@ Use `--scale 0.05 --output-root <temp_dir>` on any generator script for a fast 1
 - [.env.example](.env.example) — Portable PostgreSQL credential template.
 - `db/migrations/` — Ordered standard PostgreSQL SQL schema, constraint, index, and view migrations.
 - `db/` — Python modules for connection (`connection.py`), initialization & RBAC (`init_db.py`), idempotent staging-table loader (`load_data.py`), validator (`validate_db.py`), and single-command runner (`setup_all.py`).
+
+---
+
+## PatientGraph AI API and matching integration
+
+This checkout adds a modular FastAPI service named **PatientGraph AI** with interactive Swagger UI at `/docs`. Its API provides health, build metadata, read-only matching, and an authenticated development human-review queue. See [docs/api.md](docs/api.md), [docs/architecture.md](docs/architecture.md), and [docs/runbook.md](docs/runbook.md).
+
+### Problem and solution
+
+Healthcare source systems can contain multiple records for one person, with spelling, formatting, missing-field, and source-system variation. This repository provides deterministic synthetic data, normalization, blocking, pairwise similarity features, PostgreSQL ingestion/evaluation boundaries, and an API integration surface. A trained matching scorer is not included in this checkout; the API defaults to an explicitly labeled stub and does not present stub results as real ML output.
+
+### Technology and supported runtime
+
+Python 3.14.8 is verified with the pinned runtime/data/database/test dependencies in `requirements.txt`. FastAPI/Pydantic provide the API and settings, Uvicorn serves it, pandas/NumPy support data and evaluation, RapidFuzz/Jellyfish support teammate features, and psycopg supports PostgreSQL. Python 3.11/3.12 and other operating systems are not yet verified against this exact lock set.
+
+### Quick start
+
+```powershell
+python --version  # verify this reports Python 3.14.8
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+.\.venv\Scripts\python.exe -m uvicorn api.main:app --reload
+```
+
+Browse `http://127.0.0.1:8000/docs`. With no `DATABASE_URL`, `/health` reports development mode and does not claim a database connection. If `DATABASE_URL` is configured, health checks actual connectivity; `DATABASE_REQUIRED=true` makes database failure return `503`.
+
+### API and review queue
+
+Endpoints: `GET /health`, `GET /version`, `POST /match`, `GET /review-queue`, `GET /review-queue/{review_id}`, and `POST /review-queue/{review_id}/decision`. Review routes require `X-Review-API-Key`; configure a private development key in ignored `.env`. In-memory development reviews are not durable. PostgreSQL review persistence is not enabled pending schema coordination. Approval records a decision and does not merge records. Full examples and error codes are in [docs/api.md](docs/api.md).
+
+### Data, matching and evaluation
+
+The team has implemented normalization, candidate blocking and deterministic features. No trainer, trained artifact, real scoring pipeline, or final calibrated thresholds were found. `make train` and `make predict` intentionally exit with an explanatory message. To evaluate an actual externally generated prediction CSV, use `source_record_id,predicted_entity_id` columns and run:
+
+```powershell
+python -m evaluation.cli --split dev --predictions-csv .\predictions.csv --gt-source csv --dev-pair-diagnostics
+python -m scripts.error_slices --predictions .\predictions.csv --output-dir .\artifacts\error_slices
+```
+
+The error-slice tool uses only unsealed dev pairs, records and ground truth. It writes JSON, CSV and readable text, and reports confidence/incremental slices unavailable when their input artifacts are not supplied. Never tune from sealed test labels.
+
+### PostgreSQL and Docker
+
+Follow the existing PostgreSQL setup above and [docs/runbook.md](docs/runbook.md). `python -m db.setup_all --mode team` initializes unsealed team data. After configuring ignored `.env`, `docker compose -p patientgraph-local up --build -d` starts the API at host port `8001` and PostgreSQL at host port `5436` by default, avoiding common local conflicts; the named DB volume persists until explicitly removed. Compose API database URLs use hostname `db:5432`; host tools use `127.0.0.1:5436`. The app uses an actual database health check when `DATABASE_URL` is configured. Docker images exclude datasets, sealed labels, `.env`, and local virtual environments.
+
+### Testing, lint and reproducibility
+
+```powershell
+python -m scripts.run_tests_in_isolated_copy
+python -m ruff check api scripts/error_slices.py scripts/run_tests_in_isolated_copy.py tests/test_api.py tests/test_review_api.py tests/test_review_repository.py tests/test_review_service.py tests/test_feature_evidence_adapter.py tests/test_error_slices.py
+```
+
+The isolated test command generates required workspace data in a temporary source copy, runs all pytest tests, then removes the copy. `python -m pytest -q` runs directly against the current checkout and requires a full generated workspace. `make setup`, `make test`, `make lint`, `make run`, `make generate`, `make load`, and `make evaluate PREDICTIONS_CSV=...` are available where GNU Make is installed. CI has separate lint, unit, generated-data, PostgreSQL integration and Docker smoke jobs. CI generates ephemeral credentials at runtime and does not require repository secrets for these jobs.
+
+### Verification status and limitations
+
+On Python 3.14.8, the full documented generation and validation sequence passed in a disposable project copy; its complete run reported **262 passed, 6 skipped, 0 failed** (the six database tests are intentionally skipped because the isolated runner does not copy `.env`). With Docker Desktop running, PostgreSQL 18.3 initialized in Team Mode and `tests/test_database.py tests/test_evaluation.py` reported **16 passed, 1 skipped**. Five of the six previously skipped live DB checks passed; the sealed-test query remains skipped because Team Mode contains zero sealed labels. The API and database containers both report healthy; live `/health` reports `database_connected`, `/docs` and `/openapi.json` return 200, and `/version` reports the current Git SHA with `model_version: null`. The matching demo remains in explicit stub mode. Running pytest directly against an ungenerated checkout still encounters the known missing `dataset/master_patients.csv`; `scripts.run_tests_in_isolated_copy` resolves this without changing tracked CSVs. API/Person 3 Ruff checks pass; whole-repository Ruff finds 92 style findings in teammate-owned modules/tests, left unchanged. CI is configured but has not run. See [docs/limitations.md](docs/limitations.md) for the remaining model, review persistence, and team-confirmation dependencies.
+
+### Team contributions
+
+Repository-level responsibilities visible in code: normalization (`normalise.py`), blocking (`blocking.py`), feature extraction (`features.py`), data/PostgreSQL/evaluation (`db/`, `evaluation/`, `scripts/`), and API/review integration (`api/`). Individual names and exact contributions require confirmation from the team; this README does not infer personal attribution.

@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from api.config import Settings
 from api.dependencies import get_matcher_dependency, get_settings_dependency
 from api.schemas import CandidateEvidence, MatchCandidate, MatchRequest, MatchResponse
+from api.services.feature_evidence import adapt_feature_evidence
 from api.services.matcher import Matcher, MatchingEngineUnavailable
 from api.services.reason_codes import assess_safety, generate_reasons
 from api.services.score_bands import classify_score
@@ -37,7 +38,7 @@ def match(
     request_id = str(uuid4())
     try:
         raw_candidates = matcher.find_matches(
-            request.model_dump(mode="json", exclude={"k"}, exclude_none=True),
+            request.to_matcher_record(),
             request.k,
         )
         candidates: list[MatchCandidate] = []
@@ -46,8 +47,9 @@ def match(
             raw_band = classify_score(evidence.score, settings)
             if evidence.band is not None and evidence.band is not raw_band:
                 raise ValueError("matcher supplied a band inconsistent with its score")
-            reasons = generate_reasons(evidence.features)
-            safety = assess_safety(raw_band, evidence.features, reasons)
+            adapted_features = adapt_feature_evidence(evidence.features)
+            reasons = generate_reasons(adapted_features)
+            safety = assess_safety(raw_band, adapted_features, reasons)
             candidates.append(
                 MatchCandidate(
                     record_id=evidence.record_id,

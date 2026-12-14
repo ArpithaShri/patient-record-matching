@@ -9,9 +9,11 @@ from api.config import Settings
 from api.dependencies import (
     get_database_dependency,
     get_matcher_dependency,
+    get_review_repository_dependency,
     get_settings_dependency,
 )
 from api.main import app
+from api.repositories.review_repository import InMemoryReviewRepository
 from api.schemas import CandidateEvidence
 from api.services.reason_codes import ReasonCode
 
@@ -124,7 +126,11 @@ def test_health_production_without_database_is_not_ready(client: TestClient) -> 
         configured=False
     )
     app.dependency_overrides[get_settings_dependency] = lambda: Settings(
-        app_environment="production", database_required=None
+        app_environment="production",
+        database_required=None,
+        review_repository_mode="postgres",
+        review_api_key="production-test-key",
+        reviewer_id="health-check-reviewer",
     )
 
     response = client.get("/health")
@@ -493,3 +499,175 @@ def test_candidate_schema_rejects_non_finite_feature_values() -> None:
                 "features": {"name_similarity": float("inf")},
             }
         )
+
+
+def test_match_accepts_baseline_teammate_record_format(client: TestClient) -> None:
+    matcher = FakeMatcher([{"record_id": "MATCHED_001", "score": 0.81}])
+    app.dependency_overrides[get_matcher_dependency] = lambda: matcher
+    payload = {
+        "source_record_id": "CLIN_B_000027",
+        "patient_name": "Mira Patel",
+        "date_of_birth": "02/05/1980",
+        "gender": "F",
+        "phone_number": "555-123-4567",
+        "address": "1 Main St",
+        "insurance_member_number": "****1234",
+        "source_system": "Clinic B",
+        "record_date": "2024-01-01",
+    }
+
+    response = client.post("/match", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["total_matches"] == 1
+    assert response.json()["matches"][0]["record_id"] == "MATCHED_001"
+    assert matcher.last_record == {
+        "record_id": "CLIN_B_000027",
+        "patient_name": "Mira Patel",
+        "source_record_id": "CLIN_B_000027",
+        "full_name": "Mira Patel",
+        "date_of_birth": "02/05/1980",
+        "gender": "F",
+        "phone_number": "555-123-4567",
+        "address": "1 Main St",
+        "insurance_member_number": "****1234",
+        "source_system": "Clinic B",
+        "record_date": "2024-01-01",
+    }
+
+
+def test_match_accepts_source_e_record_format_and_preserves_partial_identifier(
+    client: TestClient,
+) -> None:
+    matcher = FakeMatcher([{"record_id": "MATCHED_001", "score": 0.81}])
+    app.dependency_overrides[get_matcher_dependency] = lambda: matcher
+    payload = {
+        "source_record_id": "TELE_E_000027",
+        "full_name": "Mira Patel",
+        "dob": "1980-02-05",
+        "sex": "female",
+        "contact_phone": "+1-555-123-4567",
+        "residential_address": "1 Main Street",
+        "insurance_partial_id": "PR-XXXXXX",
+        "visit_timestamp": "2024-01-01T12:00:00Z",
+        "email_address": "mira@example.test",
+    }
+
+    response = client.post("/match", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["total_matches"] == 1
+    assert response.json()["matches"][0]["record_id"] == "MATCHED_001"
+    assert matcher.last_record["source_record_id"] == "TELE_E_000027"
+    assert matcher.last_record["patient_name"] == "Mira Patel"
+    assert matcher.last_record["date_of_birth"] == "1980-02-05"
+    assert matcher.last_record["gender"] == "female"
+    assert matcher.last_record["phone_number"] == "+1-555-123-4567"
+    assert matcher.last_record["address"] == "1 Main Street"
+    assert matcher.last_record["insurance_member_partial"] == "PR-XXXXXX"
+    assert "insurance_member_number" not in matcher.last_record
+    assert matcher.last_record["email_address"] == "mira@example.test"
+
+
+def test_match_keeps_full_and_partial_insurance_inputs_separate(
+    client: TestClient,
+) -> None:
+    matcher = FakeMatcher([{"record_id": "MATCHED_001", "score": 0.81}])
+    app.dependency_overrides[get_matcher_dependency] = lambda: matcher
+
+    response = client.post(
+        "/match",
+        json={
+            "first_name": "Mira",
+            "insurance_member_number": "MEMBER-123456",
+            "insurance_member_partial": "****3456",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total_matches"] == 1
+    assert response.json()["matches"][0]["record_id"] == "MATCHED_001"
+    assert matcher.last_record["insurance_member_number"] == "MEMBER-123456"
+    assert matcher.last_record["insurance_member_partial"] == "****3456"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "record_id": "REC_A",
+            "source_record_id": "REC_B",
+        },
+        {
+            "full_name": "Mira Patel",
+            "patient_name": "Mira Patil",
+        },
+        {
+            "record_id": "REC_A",
+            "date_of_birth": "1980-02-05",
+            "dob": "1981-02-05",
+        },
+    ],
+)
+def test_match_rejects_conflicting_alias_values(
+    client: TestClient, payload: dict[str, str]
+) -> None:
+    response = client.post("/match", json=payload)
+
+    assert response.status_code == 422
+
+
+def test_actual_numeric_feature_flags_produce_reasons_without_changing_score(
+    client: TestClient,
+) -> None:
+    app.dependency_overrides[get_matcher_dependency] = lambda: FakeMatcher(
+        [
+            {
+                "record_id": "CANDIDATE_001",
+                "score": 0.973,
+                "features": {
+                    "name_jaro_winkler": 0.96,
+                    "dob_exact_match": 1,
+                    "dob_day_month_swapped_match": 0,
+                    "dob_one_day_diff": 0,
+                    "dob_ambiguous_either": 0,
+                    "dob_missing_either": 0,
+                    "phone_exact_match": 1,
+                    "phone_last_7_match": 1,
+                    "phone_missing_either": 0,
+                },
+            }
+        ]
+    )
+
+    response = client.post("/match", json={"first_name": "Mira"})
+
+    assert response.status_code == 200
+    candidate = response.json()["matches"][0]
+    assert candidate["score"] == 0.973
+    assert candidate["features"]["dob_exact_match"] == 1.0
+    reason_codes = {reason["code"] for reason in candidate["reasons"]}
+    assert "DOB_EXACT_MATCH" in reason_codes
+    assert "PHONE_EXACT_MATCH" in reason_codes
+    assert "PHONE_CONFLICT" not in reason_codes
+
+
+def test_post_match_does_not_enqueue_review_as_a_side_effect(client: TestClient) -> None:
+    repository = InMemoryReviewRepository()
+    app.dependency_overrides[get_review_repository_dependency] = lambda: repository
+    app.dependency_overrides[get_matcher_dependency] = lambda: FakeMatcher(
+        [
+            {
+                "record_id": "CANDIDATE_REVIEW",
+                "score": 0.84,
+                "features": {"name_similarity": 0.95},
+            }
+        ]
+    )
+
+    response = client.post("/match", json={"first_name": "Mira"})
+
+    assert response.status_code == 200
+    assert response.json()["matches"][0]["recommended_action"] == "manual_review"
+    _, total = repository.list_reviews(status=None, limit=100, offset=0)
+    assert total == 0
