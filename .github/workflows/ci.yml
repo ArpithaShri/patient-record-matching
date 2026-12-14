@@ -130,6 +130,10 @@ jobs:
           export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
           echo "::add-mask::$POSTGRES_PASSWORD"
           export GIT_COMMIT_SHA="${{ github.sha }}"
+          {
+            echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+            echo "GIT_COMMIT_SHA=$GIT_COMMIT_SHA"
+          } >> "$GITHUB_ENV"
           docker compose up --build -d
           for attempt in $(seq 1 30); do
             if curl --fail http://localhost:8000/health; then break; fi
