@@ -7,7 +7,8 @@
 - Review authentication is a shared API key and one configured reviewer ID, not a production identity/access-control system.
 - No automatic entity merges occur. The entity assignment tables exist but no approved decision handoff/grouping workflow was found.
 - Incremental verification checks ingestion/schema/baseline invariants; it does not perform model-based incremental matching.
-- No actual prediction artifact was available when this work was performed. Error-slice results are therefore pending predictions; only utility mechanics are tested with synthetic fixtures.
+- The matching database contains zero predicted record assignments and zero predicted entities. No actual development predictions were available, so error-slice result metrics remain pending; only utility mechanics are tested with synthetic fixtures.
 - Python 3.14.8 on Windows x64 is the only runtime combination verified with the pinned dependency set here. Other Python versions/platforms require CI confirmation.
-- PostgreSQL integration and Docker Compose could not be exercised locally because no PostgreSQL client/service was available and the Docker daemon was stopped. CI is configured but has not run in this workspace.
+- Docker Compose and PostgreSQL 18.3 were verified locally. Team Mode loaded 230,000 source rows and 159,989 unsealed GT rows, with zero sealed labels. The API and DB containers both passed health checks. CI is configured but has not run because local commits have not been pushed.
+- PostgreSQL review persistence remains unavailable; no approved review schema or review tables exist. The proposal under `docs/proposals/` has no approval recorded on the refreshed GitHub main/PR review history.
 - Team member names/individual contribution statements require confirmation. Repository components can be described, but attribution should not be inferred.
