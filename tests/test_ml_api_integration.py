@@ -513,3 +513,19 @@ def test_real_trained_artifact_dev_slice_end_to_end(tmp_path: Path) -> None:
     finally:
         app.dependency_overrides.clear()
         clear_runtime_caches()
+
+
+def test_settings_derives_matcher_database_url_from_pg_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PGHOST", "127.0.0.1")
+    monkeypatch.setenv("PGPORT", "5432")
+    monkeypatch.setenv("PGDATABASE", "patient_matching")
+    monkeypatch.setenv("MATCHING_DB_USER", "track_e_matcher")
+    monkeypatch.setenv("MATCHING_DB_PASSWORD", "s@fe/p@ss#1")
+
+    derived = Settings(_env_file=None)
+    assert derived.database_url is not None
+    rendered = derived.database_url.get_secret_value()
+    assert rendered.startswith("postgresql+psycopg2://track_e_matcher:")
+    assert "@127.0.0.1:5432/patient_matching" in rendered

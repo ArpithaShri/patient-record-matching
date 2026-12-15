@@ -97,17 +97,31 @@ def _load_corpus_records_for_engine(settings: Settings) -> tuple[str, pd.DataFra
             )
         from sqlalchemy import create_engine as sa_create_engine
 
-        from entity_index import EntityIndex
+        from entity_index import EntityIndex, PostgresRestorationError
 
+        has_fallback_corpus = (
+            settings.matcher_corpus_path is not None
+            or settings.database_url is not None
+        )
         engine = sa_create_engine(settings.database_url.get_secret_value(), pool_pre_ping=True)
-        with engine.connect() as conn:
-            raw_conn = conn.connection.driver_connection or conn.connection
-            index = EntityIndex.from_postgres(
-                settings.entity_index_run_id,
-                connection=raw_conn,
-                allow_empty=False,
-            )
-        return f"pg_run:{settings.entity_index_run_id}", index.records_dataframe()
+        try:
+            with engine.connect() as conn:
+                raw_conn = conn.connection.driver_connection or conn.connection
+                index = EntityIndex.from_postgres(
+                    settings.entity_index_run_id,
+                    connection=raw_conn,
+                    allow_empty=False,
+                )
+            return f"pg_run:{settings.entity_index_run_id}", index.records_dataframe()
+        except PostgresRestorationError as exc:
+            if (
+                "Unknown or missing run_id" in str(exc) or "empty entity index" in str(exc)
+            ) and settings.matcher_corpus_path is not None:
+                pass
+            elif not has_fallback_corpus:
+                raise MatchingEngineUnavailable(str(exc)) from None
+            else:
+                raise MatchingEngineUnavailable(str(exc)) from None
 
     if settings.matcher_corpus_path:
         corpus_path = Path(settings.matcher_corpus_path)
@@ -364,7 +378,11 @@ def get_linking_runtime_dependency(
             if index is None:
                 index = EntityIndex()
 
-            if settings.matcher_corpus_path and index.record_count == 0:
+            if (
+                settings.matcher_corpus_path
+                and index.record_count == 0
+                and settings.entity_index_run_id is None
+            ):
                 corpus_path = Path(settings.matcher_corpus_path)
                 if not corpus_path.exists():
                     raise HTTPException(

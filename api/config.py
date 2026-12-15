@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import Field, FiniteFloat, SecretStr, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
@@ -49,6 +50,11 @@ class Settings(BaseSettings):
     review_api_key: SecretStr | None = None
     reviewer_id: str = Field(default="demo-reviewer", min_length=1, max_length=128)
     review_load_demo_fixtures: bool = False
+    pghost: str | None = None
+    pgport: int | None = None
+    pgdatabase: str | None = None
+    matching_db_user: str | None = None
+    matching_db_password: SecretStr | None = None
 
     @field_validator("review_repository_mode", mode="before")
     @classmethod
@@ -70,6 +76,26 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_threshold_order(self) -> "Settings":
+        if (
+            self.database_url is None
+            and self.pghost
+            and self.pgport is not None
+            and self.pgdatabase
+            and self.matching_db_user
+            and self.matching_db_password is not None
+            and self.matching_db_password.get_secret_value().strip()
+        ):
+            derived = URL.create(
+                drivername="postgresql+psycopg2",
+                username=self.matching_db_user.strip(),
+                password=self.matching_db_password.get_secret_value(),
+                host=self.pghost.strip(),
+                port=self.pgport,
+                database=self.pgdatabase.strip(),
+            )
+            self.database_url = SecretStr(
+                derived.render_as_string(hide_password=False)
+            )
         if self.review_threshold >= self.auto_match_threshold:
             raise ValueError("REVIEW_THRESHOLD must be less than AUTO_MATCH_THRESHOLD")
         if not self.reviewer_id.strip():
