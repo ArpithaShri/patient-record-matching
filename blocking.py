@@ -20,12 +20,13 @@ Blocking strategies implemented:
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_right
-from collections import Counter, defaultdict
-from dataclasses import dataclass
 import math
 import numbers
-from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import jellyfish
 
@@ -33,14 +34,14 @@ from normalise import NormalizedDOB, normalize_dob, normalize_name, normalize_ph
 
 __all__ = [
     "ALL_STRATEGIES",
+    "STRATEGY_DOB_FIRST_INITIAL",
+    "STRATEGY_NAME_TRIGRAM",
+    "STRATEGY_PHONETIC_SURNAME_BIRTH_YEAR",
+    "STRATEGY_PHONE_LAST_7",
+    "STRATEGY_SORTED_NAME_TOKENS",
     "BlockingConfig",
     "BlockingResult",
     "CandidatePair",
-    "STRATEGY_DOB_FIRST_INITIAL",
-    "STRATEGY_NAME_TRIGRAM",
-    "STRATEGY_PHONE_LAST_7",
-    "STRATEGY_PHONETIC_SURNAME_BIRTH_YEAR",
-    "STRATEGY_SORTED_NAME_TOKENS",
     "extract_name_trigrams",
     "generate_candidate_pairs",
     "keys_dob_first_initial",
@@ -110,13 +111,13 @@ class BlockingConfig:
     dob_column: str = "date_of_birth"
     phone_column: str = "phone_number"
     phonetic_algorithm: Literal["metaphone", "soundex", "nysiis"] = "metaphone"
-    dob_formats: Optional[Sequence[str]] = None
+    dob_formats: Sequence[str] | None = None
     dob_errors: Literal["coerce", "raise"] = "coerce"
     include_swapped_dob: bool = True
     trigram_size: int = 3
     trigram_threshold: float = 0.45
-    max_block_size: Optional[int] = None
-    max_trigram_df: Optional[int] = DEFAULT_MAX_TRIGRAM_DF
+    max_block_size: int | None = None
+    max_trigram_df: int | None = DEFAULT_MAX_TRIGRAM_DF
 
     def __post_init__(self) -> None:
         if not self.strategies:
@@ -217,10 +218,10 @@ class _PreparedRecord:
     """Internal normalised projection of one input record."""
 
     record_id: Any
-    ordered_name: Optional[str]
-    sorted_name: Optional[str]
-    dob: Optional[NormalizedDOB]
-    phone_digits: Optional[str]
+    ordered_name: str | None
+    sorted_name: str | None
+    dob: NormalizedDOB | None
+    phone_digits: str | None
 
 
 def _is_missing_id(value: Any) -> bool:
@@ -235,9 +236,7 @@ def _is_missing_id(value: Any) -> bool:
                 return True
         except (TypeError, ValueError, OverflowError):
             pass
-    if type(value).__name__ in {"NAType", "NaTType"}:
-        return True
-    return False
+    return type(value).__name__ in {"NAType", "NaTType"}
 
 
 def _coerce_records(
@@ -315,7 +314,7 @@ def _prepare_records(
     return prepared
 
 
-def _extract_surname(ordered_name: Optional[str]) -> Optional[str]:
+def _extract_surname(ordered_name: str | None) -> str | None:
     """Extract the likely surname token from an ordered, title-free name."""
     if not ordered_name:
         return None
@@ -325,7 +324,7 @@ def _extract_surname(ordered_name: Optional[str]) -> Optional[str]:
     return active[-1] if active else None
 
 
-def _extract_first_initial(ordered_name: Optional[str]) -> Optional[str]:
+def _extract_first_initial(ordered_name: str | None) -> str | None:
     """Extract the leading alphanumeric character from an ordered, title-free name."""
     if not ordered_name:
         return None
@@ -336,7 +335,7 @@ def _extract_first_initial(ordered_name: Optional[str]) -> Optional[str]:
     return None
 
 
-def _dob_candidates(dob: Optional[NormalizedDOB], include_swapped: bool) -> tuple[str, ...]:
+def _dob_candidates(dob: NormalizedDOB | None, include_swapped: bool) -> tuple[str, ...]:
     """Select ISO date strings to use as blocking components."""
     if dob is None:
         return ()
@@ -392,7 +391,7 @@ def _keys_sorted_name_tokens_from_prepared(rec: _PreparedRecord) -> tuple[str, .
 def keys_phonetic_surname_birth_year(
     record: Mapping[str, Any],
     *,
-    config: Optional[BlockingConfig] = None,
+    config: BlockingConfig | None = None,
 ) -> tuple[str, ...]:
     """Compute Strategy 1 blocking keys: phonetic surname + 4-digit birth year."""
     cfg = config or BlockingConfig()
@@ -413,7 +412,7 @@ def keys_phonetic_surname_birth_year(
 def keys_dob_first_initial(
     record: Mapping[str, Any],
     *,
-    config: Optional[BlockingConfig] = None,
+    config: BlockingConfig | None = None,
 ) -> tuple[str, ...]:
     """Compute Strategy 2 blocking keys: DOB + first initial."""
     cfg = config or BlockingConfig()
@@ -434,7 +433,7 @@ def keys_dob_first_initial(
 def keys_phone_last_7(
     record: Mapping[str, Any],
     *,
-    config: Optional[BlockingConfig] = None,
+    config: BlockingConfig | None = None,
 ) -> tuple[str, ...]:
     """Compute Strategy 3 blocking keys: last 7 digits of phone number."""
     cfg = config or BlockingConfig()
@@ -452,7 +451,7 @@ def keys_phone_last_7(
 def keys_sorted_name_tokens(
     record: Mapping[str, Any],
     *,
-    config: Optional[BlockingConfig] = None,
+    config: BlockingConfig | None = None,
 ) -> tuple[str, ...]:
     """Compute Strategy 5 blocking keys: sorted normalised name tokens."""
     cfg = config or BlockingConfig()
@@ -468,7 +467,7 @@ def keys_sorted_name_tokens(
 
 
 def extract_name_trigrams(
-    name: Optional[str],
+    name: str | None,
     *,
     n: int = 3,
     already_normalised: bool = False,
@@ -529,7 +528,7 @@ def _canonical_pair_indices(
 def _emit_bucket_pairs(
     buckets: Mapping[str, list[int]],
     prepared: list[_PreparedRecord],
-    max_block_size: Optional[int],
+    max_block_size: int | None,
 ) -> dict[tuple[int, int], str]:
     """Emit deduplicated ``(i, j) -> first_matching_key`` pairs from hash buckets."""
     pairs: dict[tuple[int, int], str] = {}
@@ -553,7 +552,7 @@ def _emit_bucket_pairs(
 def _run_bucket_strategy(
     prepared: list[_PreparedRecord],
     key_fn: Callable[[_PreparedRecord], tuple[str, ...]],
-    max_block_size: Optional[int],
+    max_block_size: int | None,
 ) -> dict[tuple[int, int], str]:
     """Index records into hash buckets using *key_fn* and emit candidate pairs."""
     buckets: dict[str, list[int]] = defaultdict(list)
@@ -650,7 +649,7 @@ def _run_trigram_strategy(
 def generate_candidate_pairs(
     records: Iterable[Mapping[str, Any]] | Any,
     *,
-    config: Optional[BlockingConfig] = None,
+    config: BlockingConfig | None = None,
 ) -> BlockingResult:
     """Generate deduplicated candidate record pairs across configured blocking strategies.
 
@@ -744,7 +743,7 @@ def generate_candidate_pairs(
     )
 
 
-def _main(argv: Optional[Sequence[str]] = None) -> int:
+def _main(argv: Sequence[str] | None = None) -> int:
     """Run candidate blocking from the command line on a CSV dataset."""
     parser = argparse.ArgumentParser(
         description="Run multi-pass candidate blocking on a patient records CSV."

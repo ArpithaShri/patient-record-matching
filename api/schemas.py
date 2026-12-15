@@ -365,6 +365,7 @@ class ReviewDecisionRequest(BaseModel):
 
     decision: Literal["approve", "reject"]
     decision_reason: str = Field(min_length=1, max_length=2000)
+    target_entity_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("decision_reason")
     @classmethod
@@ -372,6 +373,13 @@ class ReviewDecisionRequest(BaseModel):
         if not value.strip():
             raise ValueError("decision_reason must not be blank")
         return value.strip()
+
+    @field_validator("target_entity_id")
+    @classmethod
+    def validate_target_entity_id(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("target_entity_id must not be blank")
+        return value.strip() if value is not None else None
 
 
 class ReviewEnqueueRequest(BaseModel):
@@ -381,6 +389,8 @@ class ReviewEnqueueRequest(BaseModel):
 
     record_a: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     record_b: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    target_entity_id: str | None = Field(default=None, max_length=64)
+    run_id: str | None = Field(default=None, max_length=128)
     score: Annotated[FiniteFloat, Field(ge=0, le=1)]
     raw_band: DecisionBand
     recommended_action: RecommendedAction
@@ -443,6 +453,9 @@ class ReviewRecord(BaseModel):
     review_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
     record_a: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     record_b: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    target_entity_id: str | None = None
+    assigned_entity_id: str | None = None
+    run_id: str | None = None
     score: Annotated[FiniteFloat, Field(ge=0, le=1)]
     raw_band: DecisionBand
     recommended_action: RecommendedAction
@@ -459,9 +472,14 @@ class ReviewRecord(BaseModel):
     reviewer_id: str | None = None
     decision_reason: str | None = None
     merge_status: MergeStatus = MergeStatus.NOT_STARTED
+    reconciliation_status: Literal[
+        "not_started", "pending", "completed", "failed", "not_applicable"
+    ] = "not_started"
+    reconciled_at: datetime | None = None
+    reconciliation_error: str | None = None
     audit_history: list[ReviewAuditEvent] = Field(default_factory=list)
 
-    @field_validator("created_at", "reviewed_at")
+    @field_validator("created_at", "reviewed_at", "reconciled_at")
     @classmethod
     def require_aware_review_timestamps(cls, value: datetime | None) -> datetime | None:
         if value is not None and (
@@ -510,3 +528,125 @@ class ReviewListResponse(BaseModel):
     limit: int = Field(ge=1, le=100)
     offset: int = Field(ge=0)
     repository_mode: Literal["memory", "postgres"]
+
+
+class BatchLinkRequest(BaseModel):
+    """Batch of incoming patient records to resolve incrementally."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    batch_id: str | None = Field(default=None, min_length=1, max_length=128)
+    run_id: str | None = Field(default=None, min_length=1, max_length=128)
+    records: list[MatchRequest] = Field(min_length=1, max_length=5000)
+    enqueue_reviews: bool = True
+    persist: bool = True
+
+
+class BatchLinkDecisionItem(BaseModel):
+    """Incremental entity-linking decision for one incoming record."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_record_id: str
+    outcome: Literal["AUTO_LINK", "MANUAL_REVIEW", "NEW_ENTITY"]
+    assigned_entity_id: str | None = None
+    matched_record_id: str | None = None
+    score: float | None = None
+    raw_band: DecisionBand | None = None
+    review_id: str | None = None
+    safety_flags: list[ReasonCode] = Field(default_factory=list)
+    reason_codes: list[ReasonCode] = Field(default_factory=list)
+    decision_reason: str
+    candidate_count: int = Field(ge=0)
+    reused_from_checkpoint: bool = False
+
+
+class BatchLinkResponse(BaseModel):
+    """Summary and per-record decisions returned by ``POST /link-batch``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    batch_id: str
+    run_id: str | None = None
+    status: str
+    model_version: str | None
+    total_records: int = Field(ge=0)
+    auto_linked: int = Field(ge=0)
+    manual_review: int = Field(ge=0)
+    new_entities: int = Field(ge=0)
+    enqueued_reviews: int = Field(ge=0)
+    persisted_to_postgres: bool = False
+    decisions: list[BatchLinkDecisionItem]
+
+
+class ReconciliationRunRequest(BaseModel):
+    """Optional filter for reconciling decided review items into EntityIndex."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    review_ids: list[str] | None = None
+    run_id: str | None = Field(default=None, min_length=1, max_length=128)
+    persist: bool = True
+
+
+class ReconciliationItemStatus(BaseModel):
+    """Outcome of reconciling a single approved or rejected review decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    review_id: str
+    record_id: str
+    decision: Literal["approved", "rejected"]
+    action: str
+    assigned_entity_id: str | None = None
+    reconciliation_status: Literal["completed", "failed"]
+    error: str | None = None
+
+
+class ReconciliationRunResponse(BaseModel):
+    """Aggregate reconciliation summary returned by ``POST /reviews/reconcile``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    processed: int = Field(ge=0)
+    approved_linked: int = Field(ge=0)
+    rejected_kept_separate: int = Field(ge=0)
+    idempotent_replays: int = Field(ge=0)
+    failed: int = Field(ge=0)
+    persisted_to_postgres: bool = False
+    items: list[ReconciliationItemStatus] = Field(default_factory=list)
+
+
+class EntitySummary(BaseModel):
+    """Compact summary of one resolved patient entity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entity_id: str
+    record_ids: list[str]
+    record_count: int = Field(ge=1)
+
+
+class EntityListResponse(BaseModel):
+    """Paginated list of resolved patient entities."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[EntitySummary]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    offset: int = Field(ge=0)
+    run_id: str | None = None
+
+
+class EntityDetailResponse(BaseModel):
+    """Detailed view of one patient entity and its assigned records."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entity_id: str
+    run_id: str | None = None
+    record_count: int = Field(ge=1)
+    record_ids: list[str]
+    records: list[dict[str, object]]
+    metadata: dict[str, dict[str, object]] = Field(default_factory=dict)

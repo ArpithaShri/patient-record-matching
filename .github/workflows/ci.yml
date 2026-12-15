@@ -15,10 +15,14 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt
       - run: >-
-          python -m ruff check api scripts/error_slices.py tests/test_api.py
-          tests/test_review_api.py tests/test_review_repository.py
-          tests/test_review_service.py tests/test_feature_evidence_adapter.py
-          tests/test_error_slices.py scripts/run_tests_in_isolated_copy.py
+          python -m ruff check api classifier.py matcher.py entity_index.py
+          incremental_linker.py blocking.py features.py normalise.py
+          scripts/error_slices.py tests/test_api.py tests/test_review_api.py
+          tests/test_review_repository.py tests/test_review_service.py
+          tests/test_postgres_review_repository.py tests/test_ml_api_integration.py
+          tests/test_review_reconciliation.py tests/test_pg_entity_index_restore.py
+          tests/test_feature_evidence_adapter.py tests/test_error_slices.py
+          scripts/run_tests_in_isolated_copy.py
 
   unit:
     runs-on: ubuntu-latest
@@ -29,12 +33,15 @@ jobs:
           python-version: "3.14.8"
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - name: API, matching, feature and review unit tests
+      - name: API, matching, feature, ML, linking and review unit tests
         run: >-
           python -m pytest -q tests/test_api.py tests/test_review_api.py
           tests/test_review_repository.py tests/test_review_service.py
-          tests/test_features.py tests/test_blocking.py tests/test_feature_evidence_adapter.py
-          tests/test_error_slices.py
+          tests/test_postgres_review_repository.py tests/test_ml_api_integration.py
+          tests/test_review_reconciliation.py tests/test_pg_entity_index_restore.py
+          tests/test_features.py tests/test_blocking.py tests/test_matcher_ml.py
+          tests/test_incremental_linker.py tests/test_entity_index.py
+          tests/test_feature_evidence_adapter.py tests/test_error_slices.py
 
   generated-data:
     runs-on: ubuntu-latest
@@ -114,8 +121,8 @@ jobs:
           EVAL_DB_PASSWORD=$CI_EVALUATOR_PASSWORD
           EOF
       - run: python -m db.setup_all --mode team
-      - name: PostgreSQL integrity and evaluation integration tests
-        run: python -m pytest -q tests/test_database.py tests/test_evaluation.py
+      - name: PostgreSQL integrity, review repository, and evaluation integration tests
+        run: python -m pytest -q tests/test_database.py tests/test_evaluation.py tests/test_postgres_review_repository.py tests/test_pg_entity_index_restore.py
       - name: Stop isolated PostgreSQL container
         if: always()
         run: docker rm --force ci-postgres || true

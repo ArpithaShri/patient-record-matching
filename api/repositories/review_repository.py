@@ -62,6 +62,20 @@ class ReviewRepository(Protocol):
         reviewer_id: str,
     ) -> ReviewRecord: ...
 
+    def update_reconciliation_state(
+        self,
+        review_id: str,
+        *,
+        reconciliation_status: str,
+        assigned_entity_id: str | None = None,
+        reconciled_at: datetime | None = None,
+        reconciliation_error: str | None = None,
+    ) -> ReviewRecord: ...
+
+    def list_reconciliation_pending(
+        self, *, run_id: str | None = None
+    ) -> list[ReviewRecord]: ...
+
 
 class InMemoryReviewRepository:
     """Temporary, process-local repository with atomic decision transitions."""
@@ -156,6 +170,12 @@ class InMemoryReviewRepository:
                     "reviewer_id": reviewer_id,
                     "decision_reason": request.decision_reason,
                     "merge_status": merge_status,
+                    "target_entity_id": (
+                        request.target_entity_id
+                        if request.target_entity_id is not None
+                        else current.target_entity_id
+                    ),
+                    "reconciliation_status": "pending",
                 }
             )
             event = ReviewAuditEvent(
@@ -175,3 +195,55 @@ class InMemoryReviewRepository:
             return updated.model_copy(
                 update={"audit_history": list(self._audit[review_id])}, deep=True
             )
+
+    def update_reconciliation_state(
+        self,
+        review_id: str,
+        *,
+        reconciliation_status: str,
+        assigned_entity_id: str | None = None,
+        reconciled_at: datetime | None = None,
+        reconciliation_error: str | None = None,
+    ) -> ReviewRecord:
+        with self._lock:
+            current = self._reviews.get(review_id)
+            if current is None:
+                raise ReviewNotFound("review not found")
+            updated = ReviewRecord.model_validate(
+                current.model_dump(mode="python", exclude={"audit_history"})
+                | {
+                    "reconciliation_status": reconciliation_status,
+                    "assigned_entity_id": (
+                        assigned_entity_id
+                        if assigned_entity_id is not None
+                        else current.assigned_entity_id
+                    ),
+                    "reconciled_at": (
+                        reconciled_at
+                        if reconciled_at is not None
+                        else current.reconciled_at
+                    ),
+                    "reconciliation_error": reconciliation_error,
+                }
+            )
+            self._reviews[review_id] = updated
+            return updated.model_copy(
+                update={"audit_history": list(self._audit[review_id])}, deep=True
+            )
+
+    def list_reconciliation_pending(
+        self, *, run_id: str | None = None
+    ) -> list[ReviewRecord]:
+        with self._lock:
+            items = [
+                review.model_copy(deep=True)
+                for review in self._reviews.values()
+                if review.status in {ReviewStatus.APPROVED, ReviewStatus.REJECTED}
+                and review.reconciliation_status
+                in {"not_started", "pending", "failed"}
+                and (run_id is None or review.run_id == run_id)
+            ]
+            items.sort(
+                key=lambda r: (r.reviewed_at or r.created_at, r.created_at, r.review_id)
+            )
+            return items

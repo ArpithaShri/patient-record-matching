@@ -12,13 +12,14 @@ and identifier fields in the Track E Patient Record Matching project:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime
 import math
 import numbers
 import re
-from typing import Any, Iterable, Literal, Mapping, Optional, Sequence
 import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Any, Literal
 
 __all__ = [
     "DEFAULT_ADDRESS_ABBREVIATIONS",
@@ -167,8 +168,8 @@ class NormalizedDOB:
         matched_formats: Formats from the configured list that matched the input.
     """
 
-    canonical: Optional[str]
-    swapped: Optional[str]
+    canonical: str | None
+    swapped: str | None
     candidates: tuple[str, ...]
     is_ambiguous: bool
     matched_formats: tuple[str, ...]
@@ -218,9 +219,7 @@ def _is_missing(value: Any) -> bool:
         except (TypeError, ValueError, OverflowError):
             pass
     # Support pandas NA / NaT without requiring pandas as a runtime dependency.
-    if type(value).__name__ in {"NAType", "NaTType"}:
-        return True
-    return False
+    return type(value).__name__ in {"NAType", "NaTType"}
 
 
 def _validate_string(value: Any, field_name: str) -> str:
@@ -239,11 +238,11 @@ def _strip_accents(text: str) -> str:
 
 
 def normalize_name(
-    name: Optional[str],
+    name: str | None,
     *,
-    titles: Optional[Iterable[str]] = None,
+    titles: Iterable[str] | None = None,
     sort_tokens: bool = True,
-) -> Optional[str]:
+) -> str | None:
     """Normalise a patient name for deterministic matching.
 
     Steps applied:
@@ -298,7 +297,7 @@ def normalize_name(
     return " ".join(tokens)
 
 
-def _swap_day_month(parsed: date) -> Optional[str]:
+def _swap_day_month(parsed: date) -> str | None:
     """Return day/month-swapped ISO date string if valid and distinct."""
     if parsed.day > 12 or parsed.day == parsed.month:
         return None
@@ -310,11 +309,11 @@ def _swap_day_month(parsed: date) -> Optional[str]:
 
 
 def normalize_dob(
-    dob: Optional[str | date | datetime],
+    dob: str | date | datetime | None,
     *,
-    formats: Optional[Sequence[str]] = None,
+    formats: Sequence[str] | None = None,
     errors: Literal["raise", "coerce"] = "raise",
-) -> Optional[NormalizedDOB]:
+) -> NormalizedDOB | None:
     """Normalise a date of birth without silently guessing ambiguous formats.
 
     Args:
@@ -416,11 +415,11 @@ def normalize_dob(
 
 
 def normalize_phone(
-    phone: Optional[str],
+    phone: str | None,
     *,
     target_length: int = 10,
     min_length: int = 1,
-) -> Optional[str]:
+) -> str | None:
     """Normalise a phone number by stripping non-digits and extracting trailing digits.
 
     Any trailing extension suffix (such as ``ext. 123`` or ``x45``) is removed
@@ -466,10 +465,10 @@ def normalize_phone(
 
 
 def normalize_address(
-    address: Optional[str],
+    address: str | None,
     *,
-    abbreviations: Optional[Mapping[str, str]] = None,
-) -> Optional[str]:
+    abbreviations: Mapping[str, str] | None = None,
+) -> str | None:
     """Normalise a street/mailing address.
 
     Converts the address to lowercase, removes apostrophes and periods,
@@ -509,10 +508,10 @@ def normalize_address(
 
 
 def normalize_member_number(
-    member_number: Optional[str],
+    member_number: str | None,
     *,
     min_full_length: int = 6,
-) -> Optional[NormalizedMemberNumber]:
+) -> NormalizedMemberNumber | None:
     """Normalise a patient/insurance member number while preserving visibility info.
 
     Visible alphanumeric characters are preserved (uppercased) with masking

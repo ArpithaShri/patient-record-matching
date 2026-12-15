@@ -55,6 +55,8 @@ class ReviewService:
             review_id=str(uuid4()),
             record_a=request.record_a,
             record_b=request.record_b,
+            target_entity_id=request.target_entity_id,
+            run_id=request.run_id,
             score=request.score,
             raw_band=request.raw_band,
             recommended_action=request.recommended_action,
@@ -98,6 +100,28 @@ class ReviewService:
         if not reviewer_id.strip():
             raise InvalidReviewOperation("authenticated reviewer identity is required")
         return self._repository.decide(review_id, decision, reviewer_id)
+
+    def update_reconciliation_state(
+        self,
+        review_id: str,
+        *,
+        reconciliation_status: str,
+        assigned_entity_id: str | None = None,
+        reconciled_at: datetime | None = None,
+        reconciliation_error: str | None = None,
+    ) -> ReviewRecord:
+        return self._repository.update_reconciliation_state(
+            review_id,
+            reconciliation_status=reconciliation_status,
+            assigned_entity_id=assigned_entity_id,
+            reconciled_at=reconciled_at,
+            reconciliation_error=reconciliation_error,
+        )
+
+    def list_reconciliation_pending(
+        self, *, run_id: str | None = None
+    ) -> list[ReviewRecord]:
+        return self._repository.list_reconciliation_pending(run_id=run_id)
 
     def load_demo_fixtures(self) -> tuple[ReviewRecord, ...]:
         """Load labeled synthetic pending rows for development demonstrations."""

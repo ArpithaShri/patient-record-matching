@@ -34,7 +34,10 @@ from api.schemas import (
     Reason,
     ReasonCode,
     RecommendedAction,
+    ReviewDecisionRequest,
     ReviewEnqueueRequest,
+    ReviewRecord,
+    ReviewStatus,
 )
 from api.services.feature_evidence import adapt_feature_evidence
 from api.services.reason_codes import assess_safety, generate_reasons
@@ -68,6 +71,10 @@ __all__ = [
     "LinkDecision",
     "ModelArtifactValidationError",
     "RecordLinkResult",
+    "ReviewReconciliationConflictError",
+    "ReviewReconciliationError",
+    "ReviewReconciliationItem",
+    "ReviewReconciliationSummary",
 ]
 
 logger = logging.getLogger(__name__)
@@ -102,12 +109,76 @@ class ModelArtifactValidationError(ValueError):
     """Raised when a loaded model artifact fails integrity or contract checks."""
 
 
+class ReviewReconciliationError(ValueError):
+    """Raised when applying a review decision fails validation or entity lookup."""
+
+
+class ReviewReconciliationConflictError(ReviewReconciliationError):
+    """Raised when a review decision conflicts with an already-reconciled outcome."""
+
+
 class LinkDecision(StrEnum):
     """Final incremental linking decision for one incoming record."""
 
     AUTO_LINK = "auto_link"
     MANUAL_REVIEW = "manual_review"
     NEW_ENTITY = "new_entity"
+
+
+@dataclass(frozen=True)
+class ReviewReconciliationItem:
+    """Reconciliation result for one human-reviewed candidate decision."""
+
+    review_id: str | None
+    status: ReviewStatus
+    incoming_record_id: str
+    matched_record_id: str
+    assigned_entity_id: str | None
+    rejected_entity_id: str | None
+    action: Literal[
+        "linked",
+        "rejected_singleton",
+        "rejected_preserved",
+        "rejected_unlinked",
+        "idempotent_replay",
+    ]
+    idempotent_replay: bool
+    pending_removed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "review_id": self.review_id,
+            "status": self.status.value,
+            "incoming_record_id": self.incoming_record_id,
+            "matched_record_id": self.matched_record_id,
+            "assigned_entity_id": self.assigned_entity_id,
+            "rejected_entity_id": self.rejected_entity_id,
+            "action": self.action,
+            "idempotent_replay": self.idempotent_replay,
+            "pending_removed": self.pending_removed,
+        }
+
+
+@dataclass(frozen=True)
+class ReviewReconciliationSummary:
+    """Batch summary produced by :meth:`IncrementalLinker.apply_review_decisions`."""
+
+    total_processed: int
+    approved_linked_count: int
+    rejected_count: int
+    idempotent_replay_count: int
+    persisted_to_postgres: bool
+    items: tuple[ReviewReconciliationItem, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_processed": self.total_processed,
+            "approved_linked_count": self.approved_linked_count,
+            "rejected_count": self.rejected_count,
+            "idempotent_replay_count": self.idempotent_replay_count,
+            "persisted_to_postgres": self.persisted_to_postgres,
+            "items": [item.to_dict() for item in self.items],
+        }
 
 
 @dataclass(frozen=True)
@@ -454,6 +525,8 @@ class IncrementalLinker:
     def _decide(
         self,
         candidates: tuple[CandidateEvaluation, ...],
+        *,
+        incoming_record_id: str | None = None,
     ) -> tuple[
         LinkDecision,
         str | None,
@@ -485,6 +558,22 @@ class IncrementalLinker:
         )
         top_entity_id, top_cands = ranked_entities[0]
         best = top_cands[0]
+
+        # Ensure previously rejected pairs/entities never trigger future auto-merges.
+        if incoming_record_id is not None and (
+            self.index.is_entity_rejected(incoming_record_id, top_entity_id)
+            or any(
+                self.index.is_pair_rejected(incoming_record_id, c.record_id)
+                for c in candidates
+                if c.entity_id == top_entity_id
+            )
+        ):
+            return (
+                LinkDecision.MANUAL_REVIEW,
+                None,
+                best,
+                "previously_rejected_match",
+            )
 
         if len(ranked_entities) >= 2:
             _, second_cands = ranked_entities[1]
@@ -533,6 +622,8 @@ class IncrementalLinker:
         payload = ReviewEnqueueRequest(
             record_a=rec_id,
             record_b=best_candidate.record_id,
+            target_entity_id=best_candidate.entity_id,
+            run_id=getattr(self.settings, "entity_index_run_id", None),
             score=best_candidate.score,
             raw_band=best_candidate.raw_band,
             recommended_action=RecommendedAction.MANUAL_REVIEW,
@@ -653,7 +744,7 @@ class IncrementalLinker:
                 rec_id, adapted
             )
             decision, target_entity_id, best_cand, decision_reason = self._decide(
-                candidates
+                candidates, incoming_record_id=rec_id
             )
 
             review_id: str | None = None
@@ -690,6 +781,7 @@ class IncrementalLinker:
                     rec_id,
                     {
                         "batch_id": clean_batch_id,
+                        "record": dict(preserved),
                         "matched_record_id": best_cand.record_id if best_cand else None,
                         "score": best_cand.score if best_cand else None,
                         "raw_band": best_cand.raw_band.value if best_cand else None,
@@ -798,3 +890,427 @@ class IncrementalLinker:
             total_elapsed_ms=total_elapsed_ms,
             results=results,
         )
+
+    def _collect_decided_reviews_from_service(self) -> list[ReviewRecord]:
+        if self.review_service is None:
+            raise ReviewReconciliationError(
+                "No decisions were supplied and no ReviewService is configured."
+            )
+        collected: list[ReviewRecord] = []
+        for target_status in (ReviewStatus.APPROVED, ReviewStatus.REJECTED):
+            offset = 0
+            limit = 100
+            while True:
+                page = self.review_service.list_reviews(
+                    status=target_status, limit=limit, offset=offset
+                )
+                collected.extend(page.items)
+                offset += len(page.items)
+                if offset >= page.total or not page.items:
+                    break
+        return collected
+
+    def _normalize_review_item(
+        self, raw: ReviewRecord | Mapping[str, Any]
+    ) -> dict[str, Any]:
+        if isinstance(raw, ReviewRecord):
+            return {
+                "review_id": raw.review_id,
+                "record_a": raw.record_a,
+                "record_b": raw.record_b,
+                "status": raw.status,
+                "score": float(raw.score),
+                "target_entity_id": raw.target_entity_id,
+                "decision_reason": raw.decision_reason,
+                "model_version": raw.model_version,
+            }
+        if not isinstance(raw, Mapping):
+            raise ReviewReconciliationError(
+                f"Expected ReviewRecord or mapping, got {type(raw).__name__}."
+            )
+        raw_status = raw.get("status")
+        if raw_status is None and "decision" in raw:
+            dec = str(raw["decision"]).strip().lower()
+            if dec == "approve":
+                raw_status = ReviewStatus.APPROVED
+            elif dec == "reject":
+                raw_status = ReviewStatus.REJECTED
+            else:
+                raise ReviewReconciliationError(f"Unsupported review decision: {dec!r}")
+        try:
+            status_val = ReviewStatus(str(raw_status).strip().lower())
+        except ValueError as exc:
+            raise ReviewReconciliationError(
+                f"Invalid review status: {raw_status!r}"
+            ) from exc
+
+        rec_a = str(raw.get("record_a", "")).strip()
+        rec_b = str(raw.get("record_b", "")).strip()
+        if not rec_a or not rec_b or rec_a == rec_b:
+            raise ReviewReconciliationError(
+                "Review decision must supply two distinct non-empty record IDs (record_a, record_b)."
+            )
+        target_eid = raw.get("target_entity_id")
+        clean_target_eid = str(target_eid).strip() if target_eid not in (None, "") else None
+        raw_rid = raw.get("review_id")
+        return {
+            "review_id": str(raw_rid).strip() if raw_rid not in (None, "") else None,
+            "record_a": rec_a,
+            "record_b": rec_b,
+            "status": status_val,
+            "score": float(raw["score"]) if raw.get("score") is not None else None,
+            "target_entity_id": clean_target_eid,
+            "decision_reason": (
+                str(raw["decision_reason"]).strip()
+                if raw.get("decision_reason") is not None
+                else None
+            ),
+            "model_version": (
+                str(raw["model_version"]).strip()
+                if raw.get("model_version") is not None
+                else self.artifact.model_version
+            ),
+        }
+
+    def _resolve_incoming_and_target(
+        self,
+        rec_a: str,
+        rec_b: str,
+        explicit_target_eid: str | None,
+    ) -> tuple[str, str, str | None]:
+        """Return ``(incoming_record_id, matched_record_id, target_entity_id)``."""
+        ent_a = self.index.get_entity_id(rec_a)
+        ent_b = self.index.get_entity_id(rec_b)
+        pend_a = self.index.is_pending_review(rec_a)
+        pend_b = self.index.is_pending_review(rec_b)
+
+        if pend_a and not pend_b:
+            incoming, matched, inferred_eid = rec_a, rec_b, ent_b
+        elif pend_b and not pend_a:
+            incoming, matched, inferred_eid = rec_b, rec_a, ent_a
+        elif ent_b is not None and ent_a is None:
+            incoming, matched, inferred_eid = rec_a, rec_b, ent_b
+        elif ent_a is not None and ent_b is None:
+            incoming, matched, inferred_eid = rec_b, rec_a, ent_a
+        else:
+            incoming, matched, inferred_eid = rec_a, rec_b, ent_b
+
+        if explicit_target_eid is not None:
+            if not self.index.get_entity_records(explicit_target_eid):
+                raise ReviewReconciliationError(
+                    f"Target entity '{explicit_target_eid}' does not exist in EntityIndex."
+                )
+            if inferred_eid is not None and inferred_eid != explicit_target_eid:
+                raise ReviewReconciliationConflictError(
+                    f"Matched record '{matched}' belongs to '{inferred_eid}', "
+                    f"which conflicts with requested target_entity_id '{explicit_target_eid}'."
+                )
+            target_eid: str | None = explicit_target_eid
+        else:
+            target_eid = inferred_eid
+
+        return incoming, matched, target_eid
+
+    def apply_review_decisions(
+        self,
+        decisions: Iterable[ReviewRecord | Mapping[str, Any]] | None = None,
+        *,
+        records_lookup: Mapping[str, Mapping[str, Any]] | None = None,
+        create_new_entity_on_reject: bool = True,
+        state_path: Path | str | None = None,
+        run_id: str | None = None,
+        pg_cfg: Any = None,
+        pg_connection: Any = None,
+    ) -> ReviewReconciliationSummary:
+        """Reconcile human review decisions back into EntityIndex cleanly and idempotently.
+
+        If ``decisions`` is ``None``, fetches decided (``APPROVED``/``REJECTED``)
+        reviews from ``self.review_service``. On any validation or persistence error,
+        rolls back all in-memory index mutations atomically.
+        """
+        raw_items = (
+            list(decisions)
+            if decisions is not None
+            else self._collect_decided_reviews_from_service()
+        )
+        normalized_items = [self._normalize_review_item(item) for item in raw_items]
+        snapshot = self.index._snapshot_state()
+
+        reconciled_items: list[ReviewReconciliationItem] = []
+        approved_count = 0
+        rejected_count = 0
+        replay_count = 0
+
+        try:
+            for item in normalized_items:
+                review_id = item["review_id"]
+                status_val: ReviewStatus = item["status"]
+                if status_val is ReviewStatus.PENDING:
+                    raise ReviewReconciliationError(
+                        f"Review '{review_id or item['record_a']}' is still pending; "
+                        "approve or reject it before reconciliation."
+                    )
+
+                incoming_id, matched_id, target_eid = self._resolve_incoming_and_target(
+                    item["record_a"], item["record_b"], item["target_entity_id"]
+                )
+                review_key = review_id or (
+                    f"pair::{min(incoming_id, matched_id)}::{max(incoming_id, matched_id)}"
+                )
+                prior = self.index.get_resolved_review(review_key)
+
+                if prior is not None:
+                    prior_status = ReviewStatus(str(prior["status"]))
+                    if prior_status is not status_val:
+                        raise ReviewReconciliationConflictError(
+                            f"Review '{review_key}' was already reconciled as "
+                            f"'{prior_status.value}', conflicting with '{status_val.value}'."
+                        )
+                    if (
+                        status_val is ReviewStatus.APPROVED
+                        and target_eid is not None
+                        and prior.get("assigned_entity_id") != target_eid
+                    ):
+                        raise ReviewReconciliationConflictError(
+                            f"Approved review '{review_key}' previously linked to "
+                            f"'{prior.get('assigned_entity_id')}', conflicting with '{target_eid}'."
+                        )
+                    pending_existed = self.index.remove_pending_review(incoming_id) is not None
+                    replay_count += 1
+                    reconciled_items.append(
+                        ReviewReconciliationItem(
+                            review_id=review_id,
+                            status=status_val,
+                            incoming_record_id=incoming_id,
+                            matched_record_id=matched_id,
+                            assigned_entity_id=prior.get("assigned_entity_id"),
+                            rejected_entity_id=prior.get("rejected_entity_id"),
+                            action="idempotent_replay",
+                            idempotent_replay=True,
+                            pending_removed=pending_existed,
+                        )
+                    )
+                    continue
+
+                pending_payload = self.index.pending_reviews.get(incoming_id)
+                incoming_record: Mapping[str, Any] | None = None
+                if pending_payload and isinstance(pending_payload.get("record"), Mapping):
+                    incoming_record = pending_payload["record"]
+                elif records_lookup is not None and incoming_id in records_lookup:
+                    incoming_record = records_lookup[incoming_id]
+
+                if status_val is ReviewStatus.APPROVED:
+                    if target_eid is None:
+                        raise ReviewReconciliationError(
+                            f"Cannot apply approved review '{review_key}': target entity "
+                            f"for '{matched_id}' does not exist in EntityIndex."
+                        )
+                    existing_incoming_eid = self.index.get_entity_id(incoming_id)
+                    if existing_incoming_eid is not None:
+                        if existing_incoming_eid == target_eid:
+                            pending_removed = (
+                                self.index.remove_pending_review(incoming_id) is not None
+                            )
+                            self.index.record_resolved_review(
+                                review_key,
+                                {
+                                    "review_id": review_id,
+                                    "status": status_val.value,
+                                    "record_id": incoming_id,
+                                    "matched_record_id": matched_id,
+                                    "assigned_entity_id": target_eid,
+                                },
+                            )
+                            replay_count += 1
+                            reconciled_items.append(
+                                ReviewReconciliationItem(
+                                    review_id=review_id,
+                                    status=status_val,
+                                    incoming_record_id=incoming_id,
+                                    matched_record_id=matched_id,
+                                    assigned_entity_id=target_eid,
+                                    rejected_entity_id=None,
+                                    action="idempotent_replay",
+                                    idempotent_replay=True,
+                                    pending_removed=pending_removed,
+                                )
+                            )
+                            continue
+                        raise ReviewReconciliationConflictError(
+                            f"Incoming record '{incoming_id}' already belongs to '{existing_incoming_eid}' "
+                            f"and cannot be silently merged into '{target_eid}'."
+                        )
+
+                    if incoming_record is None:
+                        raise ReviewReconciliationError(
+                            f"Original record payload for '{incoming_id}' is unavailable "
+                            "in EntityIndex pending_reviews or records_lookup."
+                        )
+
+                    self.index.add_record(
+                        incoming_record,
+                        target_eid,
+                        confidence_score=item["score"],
+                        metadata={
+                            "decision": "review_approved",
+                            "review_id": review_id,
+                            "matched_record_id": matched_id,
+                            "model_version": item["model_version"],
+                            "decision_reason": item["decision_reason"],
+                        },
+                    )
+                    self.index.record_resolved_review(
+                        review_key,
+                        {
+                            "review_id": review_id,
+                            "status": status_val.value,
+                            "record_id": incoming_id,
+                            "matched_record_id": matched_id,
+                            "assigned_entity_id": target_eid,
+                        },
+                    )
+                    approved_count += 1
+                    reconciled_items.append(
+                        ReviewReconciliationItem(
+                            review_id=review_id,
+                            status=status_val,
+                            incoming_record_id=incoming_id,
+                            matched_record_id=matched_id,
+                            assigned_entity_id=target_eid,
+                            rejected_entity_id=None,
+                            action="linked",
+                            idempotent_replay=False,
+                            pending_removed=True,
+                        )
+                    )
+                else:
+                    # ReviewStatus.REJECTED: ensure no merge with rejected entity and prevent
+                    # automatic merging on subsequent incoming batches.
+                    rejected_eid = target_eid or self.index.get_entity_id(matched_id)
+                    existing_incoming_eid = self.index.get_entity_id(incoming_id)
+                    if (
+                        existing_incoming_eid is not None
+                        and rejected_eid is not None
+                        and existing_incoming_eid == rejected_eid
+                    ):
+                        raise ReviewReconciliationConflictError(
+                            f"Cannot reject review '{review_key}': '{incoming_id}' and "
+                            f"'{matched_id}' are already linked to '{rejected_eid}'."
+                        )
+
+                    pending_removed = (
+                        self.index.remove_pending_review(incoming_id) is not None
+                    )
+                    assigned_eid: str | None = existing_incoming_eid
+                    if existing_incoming_eid is not None:
+                        action: Literal[
+                            "rejected_singleton",
+                            "rejected_preserved",
+                            "rejected_unlinked",
+                        ] = "rejected_preserved"
+                    elif create_new_entity_on_reject and incoming_record is not None:
+                        assigned_eid = self.index.allocate_new_entity_id()
+                        self.index.add_record(
+                            incoming_record,
+                            assigned_eid,
+                            confidence_score=None,
+                            metadata={
+                                "decision": "review_rejected_singleton",
+                                "review_id": review_id,
+                                "rejected_record_id": matched_id,
+                                "rejected_entity_id": rejected_eid,
+                                "model_version": item["model_version"],
+                                "decision_reason": item["decision_reason"],
+                            },
+                        )
+                        action = "rejected_singleton"
+                    else:
+                        action = "rejected_unlinked"
+
+                    self.index.record_resolved_review(
+                        review_key,
+                        {
+                            "review_id": review_id,
+                            "status": status_val.value,
+                            "record_id": incoming_id,
+                            "matched_record_id": matched_id,
+                            "assigned_entity_id": assigned_eid,
+                            "rejected_entity_id": rejected_eid,
+                        },
+                        rejected_pair=(incoming_id, matched_id),
+                        rejected_entity_link=(
+                            (incoming_id, rejected_eid)
+                            if rejected_eid is not None
+                            else None
+                        ),
+                    )
+                    rejected_count += 1
+                    reconciled_items.append(
+                        ReviewReconciliationItem(
+                            review_id=review_id,
+                            status=status_val,
+                            incoming_record_id=incoming_id,
+                            matched_record_id=matched_id,
+                            assigned_entity_id=assigned_eid,
+                            rejected_entity_id=rejected_eid,
+                            action=action,
+                            idempotent_replay=False,
+                            pending_removed=pending_removed,
+                        )
+                    )
+
+            if state_path is not None:
+                self.index.save_state(state_path)
+            persisted_pg = False
+            if run_id is not None:
+                self.index.persist_to_postgres(
+                    run_id,
+                    cfg=pg_cfg,
+                    connection=pg_connection,
+                    update_existing=True,
+                )
+                persisted_pg = True
+        except Exception:
+            self.index._restore_snapshot(snapshot)
+            raise
+
+        return ReviewReconciliationSummary(
+            total_processed=len(reconciled_items),
+            approved_linked_count=approved_count,
+            rejected_count=rejected_count,
+            idempotent_replay_count=replay_count,
+            persisted_to_postgres=persisted_pg,
+            items=tuple(reconciled_items),
+        )
+
+    def reconcile_review_decision(
+        self,
+        review_id: str,
+        request: ReviewDecisionRequest | Mapping[str, Any],
+        *,
+        reviewer_id: str,
+        records_lookup: Mapping[str, Mapping[str, Any]] | None = None,
+        create_new_entity_on_reject: bool = True,
+        state_path: Path | str | None = None,
+        run_id: str | None = None,
+        pg_cfg: Any = None,
+        pg_connection: Any = None,
+    ) -> tuple[ReviewRecord, ReviewReconciliationSummary]:
+        """Record a decision through ``ReviewService`` and reconcile it immediately."""
+        if self.review_service is None:
+            raise ReviewReconciliationError(
+                "ReviewService must be configured on IncrementalLinker to call reconcile_review_decision()."
+            )
+        decided = self.review_service.decide(
+            review_id, request, reviewer_id=reviewer_id
+        )
+        summary = self.apply_review_decisions(
+            [decided],
+            records_lookup=records_lookup,
+            create_new_entity_on_reject=create_new_entity_on_reject,
+            state_path=state_path,
+            run_id=run_id,
+            pg_cfg=pg_cfg,
+            pg_connection=pg_connection,
+        )
+        return decided, summary

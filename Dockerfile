@@ -5,12 +5,15 @@ WORKDIR /app
 
 COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt \
-    && useradd --create-home --uid 10001 appuser
+    && useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/artifacts/models /app/artifacts/state /app/artifacts/evaluation \
+    && chown -R appuser:appuser /app/artifacts
 
 COPY --chown=appuser:appuser api ./api
-COPY --chown=appuser:appuser blocking.py features.py normalise.py ./
+COPY --chown=appuser:appuser blocking.py classifier.py entity_index.py features.py incremental_linker.py matcher.py normalise.py ./
 COPY --chown=appuser:appuser evaluation ./evaluation
 COPY --chown=appuser:appuser db ./db
+COPY --chown=appuser:appuser scripts ./scripts
 ARG GIT_COMMIT_SHA=
 ENV GIT_COMMIT_SHA=${GIT_COMMIT_SHA}
 

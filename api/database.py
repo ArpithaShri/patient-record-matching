@@ -33,7 +33,7 @@ class SqlAlchemyHealthChecker:
         if database_url:
             try:
                 self._engine = create_engine(database_url, pool_pre_ping=True)
-            except (ArgumentError, SQLAlchemyError) as exc:
+            except (ArgumentError, SQLAlchemyError, ImportError, OSError) as exc:
                 logger.error(
                     "database_configuration_invalid",
                     extra={"error_type": type(exc).__name__},
@@ -62,11 +62,13 @@ _checker: DatabaseHealthChecker | None = None
 _checker_settings: Settings | None = None
 
 
-def get_database_health_checker() -> DatabaseHealthChecker:
+def get_database_health_checker(
+    settings: Settings | None = None,
+) -> DatabaseHealthChecker:
     """Return the process-wide health adapter, rebuilding it if settings change."""
     global _checker, _checker_settings
-    settings = get_settings()
-    if _checker is None or _checker_settings is not settings:
-        _checker = SqlAlchemyHealthChecker(settings)
-        _checker_settings = settings
+    active = settings if settings is not None else get_settings()
+    if _checker is None or _checker_settings is not active:
+        _checker = SqlAlchemyHealthChecker(active)
+        _checker_settings = active
     return _checker

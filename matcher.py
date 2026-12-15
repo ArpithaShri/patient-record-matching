@@ -239,12 +239,17 @@ class MLMatchingEngine:
         return sorted(candidate_ids)
 
     def find_matches(
-        self, record: PatientInput, k: int
+        self,
+        record: PatientInput,
+        k: int,
+        *,
+        settings: Settings | None = None,
     ) -> Sequence[CandidateOutput]:
         """Retrieve, featurise, and score top-*k* candidate records."""
         if isinstance(k, bool) or not isinstance(k, int) or k < 1:
             raise ValueError("k must be a positive integer.")
 
+        active_settings = settings if settings is not None else self._settings
         query_id, adapted_query = adapt_query_record(
             record, id_column=self.blocking_config.id_column
         )
@@ -273,8 +278,8 @@ class MLMatchingEngine:
                 "score": score,
                 "features": feat_dict,
             }
-            if self._settings is not None:
-                candidate["band"] = classify_score(score, self._settings)
+            if active_settings is not None:
+                candidate["band"] = classify_score(score, active_settings)
             scored.append((score, cand_id, candidate))
 
         scored.sort(key=lambda item: (-item[0], item[1]))
@@ -291,9 +296,11 @@ class PatientMatcher:
         engine: MLMatchingEngine,
         *,
         model_version: str | None = None,
+        settings: Settings | None = None,
     ) -> None:
         self.engine = engine
         self._model_version = model_version or engine.artifact.model_version
+        self._settings = settings
 
     @property
     def model_version(self) -> str:
@@ -302,7 +309,7 @@ class PatientMatcher:
     def find_matches(
         self, record: PatientInput, k: int
     ) -> Sequence[CandidateOutput]:
-        return self.engine.find_matches(record, k)
+        return self.engine.find_matches(record, k, settings=self._settings)
 
 
 def load_ml_matcher(

@@ -6,7 +6,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from api.dependencies import get_review_service_dependency, get_reviewer_identity
+from api.dependencies import (
+    get_optional_linking_runtime_dependency,
+    get_review_service_dependency,
+    get_reviewer_identity,
+)
 from api.repositories.review_repository import ReviewDecisionConflict, ReviewNotFound
 from api.schemas import (
     ReviewDecisionRequest,
@@ -14,6 +18,7 @@ from api.schemas import (
     ReviewRecord,
     ReviewStatus,
 )
+from api.services.linking_service import LinkingRuntimeService
 from api.services.review_service import ReviewService
 
 logger = logging.getLogger(__name__)
@@ -86,10 +91,13 @@ def decide_review(
     request: ReviewDecisionRequest,
     reviewer_id: Annotated[str, Depends(get_reviewer_identity)],
     service: Annotated[ReviewService, Depends(get_review_service_dependency)],
+    linking_runtime: Annotated[
+        LinkingRuntimeService | None, Depends(get_optional_linking_runtime_dependency)
+    ] = None,
 ) -> ReviewRecord:
-    """Record a reviewer decision; approval only marks linking as pending."""
+    """Record a reviewer decision and reconcile with EntityIndex when configured."""
     try:
-        return service.decide(str(review_id), request, reviewer_id=reviewer_id)
+        updated = service.decide(str(review_id), request, reviewer_id=reviewer_id)
     except ReviewNotFound:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -102,3 +110,10 @@ def decide_review(
         ) from None
     except Exception as exc:  # noqa: BLE001 - return safe errors for repository failures.
         raise _unexpected_review_error("review_decision_failed", exc) from None
+
+    if linking_runtime is not None:
+        updated, _ = linking_runtime.reconcile_review_record(
+            updated,
+            review_service=service,
+        )
+    return updated

@@ -73,7 +73,7 @@ The committed `.env.example` uses host PostgreSQL port `5436` and API port `8001
 
 ## Troubleshooting
 
-- `503` on required DB health: confirm the URL, host reachability, and that PostgreSQL accepts connections.
-- `503` for `MATCHER_MODE=ml`: no real matching engine is wired; use `stub` for the demo or provide the team's model integration.
-- `503` for PostgreSQL review mode: review schema/repository integration is pending team confirmation.
+- `503` on required DB health: confirm `DATABASE_URL`, host reachability, and that PostgreSQL accepts connections.
+- `503` for `MATCHER_MODE=ml`: verify `MODEL_ARTIFACT_PATH` (`python -m scripts.train_matcher` if missing), optional `MODEL_VERSION`, and corpus source (`MATCHER_CORPUS_PATH`, `ENTITY_INDEX_STATE_PATH`, `ENTITY_INDEX_RUN_ID`, or PostgreSQL `raw.source_records`).
+- `503` for `REVIEW_REPOSITORY_MODE=postgres`: confirm `DATABASE_URL` is configured, PostgreSQL is running, and migration `db/migrations/006_create_review_schema.sql` (`python -m db.init_db`) has been applied.
 - API version may return a null SHA when neither valid `GIT_COMMIT_SHA` build metadata nor Git metadata is available.

@@ -11,11 +11,12 @@ Supports three distinct roles:
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import psycopg2
 from dotenv import load_dotenv
+from sqlalchemy.engine import URL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = PROJECT_ROOT / ".env"
@@ -27,11 +28,62 @@ class DBConfig:
     port: int
     database: str
     admin_user: str
-    admin_password: str
+    admin_password: str = field(repr=False)
     matching_user: str
-    matching_password: str
+    matching_password: str = field(repr=False)
     eval_user: str
-    eval_password: str
+    eval_password: str = field(repr=False)
+
+    def _build_sqlalchemy_url(
+        self,
+        username: str,
+        password: str,
+        *,
+        drivername: str = "postgresql+psycopg2",
+        database: str | None = None,
+    ) -> URL:
+        return URL.create(
+            drivername=drivername,
+            username=username,
+            password=password,
+            host=self.host,
+            port=self.port,
+            database=database or self.database,
+        )
+
+    def matcher_sqlalchemy_url(
+        self, *, drivername: str = "postgresql+psycopg2"
+    ) -> URL:
+        """Build a SQLAlchemy URL using least-privilege matcher credentials."""
+        return self._build_sqlalchemy_url(
+            self.matching_user,
+            self.matching_password,
+            drivername=drivername,
+        )
+
+    def evaluator_sqlalchemy_url(
+        self, *, drivername: str = "postgresql+psycopg2"
+    ) -> URL:
+        """Build a SQLAlchemy URL using read-only evaluator credentials."""
+        return self._build_sqlalchemy_url(
+            self.eval_user,
+            self.eval_password,
+            drivername=drivername,
+        )
+
+    def admin_sqlalchemy_url(
+        self,
+        *,
+        drivername: str = "postgresql+psycopg2",
+        database: str | None = None,
+    ) -> URL:
+        """Build a SQLAlchemy URL using admin/setup credentials."""
+        return self._build_sqlalchemy_url(
+            self.admin_user,
+            self.admin_password,
+            drivername=drivername,
+            database=database,
+        )
 
 
 def _require_env(name: str) -> str:

@@ -163,12 +163,12 @@ def configure_rbac(conn: psycopg2.extensions.connection, cfg: DBConfig) -> None:
 
             # Defensive baseline: strip PUBLIC access across database & schemas
             cur.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC;").format(db_id))
-            cur.execute("REVOKE ALL ON SCHEMA public, raw, matching, eval FROM PUBLIC;")
-            cur.execute("REVOKE ALL ON ALL TABLES IN SCHEMA raw, matching, eval FROM PUBLIC;")
-            cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA raw, matching, eval FROM PUBLIC;")
+            cur.execute("REVOKE ALL ON SCHEMA public, raw, matching, eval, review FROM PUBLIC;")
+            cur.execute("REVOKE ALL ON ALL TABLES IN SCHEMA raw, matching, eval, review FROM PUBLIC;")
+            cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA raw, matching, eval, review FROM PUBLIC;")
 
             # ------------------------------------------------------------------
-            # Matching pipeline role: raw (RO) + matching (split RO, outputs RW)
+            # Matching pipeline role: raw (RO) + matching (split RO, outputs RW) + review (RW queue, append audit)
             # EXPLICITLY ZERO PRIVILEGES on eval schema!
             # ------------------------------------------------------------------
             cur.execute(sql.SQL("REVOKE ALL ON SCHEMA eval FROM {};").format(matcher_id))
@@ -177,13 +177,23 @@ def configure_rbac(conn: psycopg2.extensions.connection, cfg: DBConfig) -> None:
             cur.execute(sql.SQL("REVOKE ALL ON SCHEMA public FROM {};").format(matcher_id))
 
             cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(db_id, matcher_id))
-            cur.execute(sql.SQL("GRANT USAGE ON SCHEMA raw, matching TO {};").format(matcher_id))
+            cur.execute(sql.SQL("GRANT USAGE ON SCHEMA raw, matching, review TO {};").format(matcher_id))
             cur.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA raw TO {};").format(matcher_id))
             cur.execute(sql.SQL("GRANT SELECT ON matching.split_records TO {};").format(matcher_id))
             cur.execute(
                 sql.SQL(
                     "GRANT SELECT, INSERT, UPDATE, DELETE ON "
                     "matching.predicted_entities, matching.record_entity_assignments TO {};"
+                ).format(matcher_id)
+            )
+            cur.execute(
+                sql.SQL(
+                    "GRANT SELECT, INSERT, UPDATE ON review.review_queue TO {};"
+                ).format(matcher_id)
+            )
+            cur.execute(
+                sql.SQL(
+                    "GRANT SELECT, INSERT ON review.review_decision_audit TO {};"
                 ).format(matcher_id)
             )
             cur.execute(
@@ -198,13 +208,13 @@ def configure_rbac(conn: psycopg2.extensions.connection, cfg: DBConfig) -> None:
             )
 
             # ------------------------------------------------------------------
-            # Evaluation role: strictly read-only across raw, matching, and eval
+            # Evaluation role: strictly read-only across raw, matching, eval, and review
             # ------------------------------------------------------------------
             cur.execute(sql.SQL("REVOKE ALL ON SCHEMA public FROM {};").format(eval_id))
-            cur.execute(sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA raw, matching, eval FROM {};").format(eval_id))
+            cur.execute(sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA raw, matching, eval, review FROM {};").format(eval_id))
             cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(db_id, eval_id))
-            cur.execute(sql.SQL("GRANT USAGE ON SCHEMA raw, matching, eval TO {};").format(eval_id))
-            cur.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA raw, matching, eval TO {};").format(eval_id))
+            cur.execute(sql.SQL("GRANT USAGE ON SCHEMA raw, matching, eval, review TO {};").format(eval_id))
+            cur.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA raw, matching, eval, review TO {};").format(eval_id))
             cur.execute(
                 sql.SQL("ALTER DEFAULT PRIVILEGES IN SCHEMA raw GRANT SELECT ON TABLES TO {};").format(eval_id)
             )
@@ -213,6 +223,9 @@ def configure_rbac(conn: psycopg2.extensions.connection, cfg: DBConfig) -> None:
             )
             cur.execute(
                 sql.SQL("ALTER DEFAULT PRIVILEGES IN SCHEMA eval GRANT SELECT ON TABLES TO {};").format(eval_id)
+            )
+            cur.execute(
+                sql.SQL("ALTER DEFAULT PRIVILEGES IN SCHEMA review GRANT SELECT ON TABLES TO {};").format(eval_id)
             )
 
         conn.commit()

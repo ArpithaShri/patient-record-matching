@@ -47,11 +47,16 @@ __all__ = [
     "CandidateMatch",
     "DuplicateEntityRecordError",
     "EntityIndex",
+    "PostgresRestorationError",
 ]
 
 
 class DuplicateEntityRecordError(ValueError):
     """Raised when attempting to add a duplicate or conflicting source_record_id."""
+
+
+class PostgresRestorationError(RuntimeError):
+    """Raised when restoring an EntityIndex from PostgreSQL fails validation."""
 
 
 @dataclass(frozen=True)
@@ -120,6 +125,9 @@ class EntityIndex:
         self._entity_to_records: dict[str, set[str]] = defaultdict(set)
         self._record_metadata: dict[str, dict[str, Any]] = {}
         self._pending_reviews: dict[str, dict[str, Any]] = {}
+        self._resolved_reviews: dict[str, dict[str, Any]] = {}
+        self._rejected_pairs: set[tuple[str, str]] = set()
+        self._rejected_entity_links: set[tuple[str, str]] = set()
         self._batch_states: dict[str, dict[str, Any]] = {}
         self._next_entity_seq: int = 1
 
@@ -151,6 +159,88 @@ class EntityIndex:
         with self._lock:
             return {k: dict(v) for k, v in self._pending_reviews.items()}
 
+    @property
+    def resolved_reviews(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._resolved_reviews.items()}
+
+    def is_pair_rejected(self, record_a: str, record_b: str) -> bool:
+        pair = (record_a, record_b) if record_a < record_b else (record_b, record_a)
+        with self._lock:
+            return pair in self._rejected_pairs
+
+    def is_entity_rejected(self, record_id: str, entity_id: str) -> bool:
+        with self._lock:
+            return (record_id, entity_id) in self._rejected_entity_links
+
+    def get_resolved_review(self, review_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            entry = self._resolved_reviews.get(review_key)
+            return dict(entry) if entry is not None else None
+
+    def record_resolved_review(
+        self,
+        review_key: str,
+        payload: Mapping[str, Any],
+        *,
+        rejected_pair: tuple[str, str] | None = None,
+        rejected_entity_link: tuple[str, str] | None = None,
+    ) -> None:
+        with self._lock:
+            self._resolved_reviews[str(review_key)] = dict(payload)
+            if rejected_pair is not None:
+                a, b = rejected_pair
+                self._rejected_pairs.add((a, b) if a < b else (b, a))
+            if rejected_entity_link is not None:
+                self._rejected_entity_links.add(
+                    (str(rejected_entity_link[0]), str(rejected_entity_link[1]))
+                )
+
+    def remove_pending_review(self, record_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._pending_reviews.pop(record_id, None)
+
+    def _snapshot_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "records": {k: dict(v) for k, v in self._records.items()},
+                "adapted_records": {k: dict(v) for k, v in self._adapted_records.items()},
+                "record_to_entity": dict(self._record_to_entity),
+                "entity_to_records": {k: set(v) for k, v in self._entity_to_records.items()},
+                "record_metadata": {k: dict(v) for k, v in self._record_metadata.items()},
+                "pending_reviews": {k: dict(v) for k, v in self._pending_reviews.items()},
+                "resolved_reviews": {k: dict(v) for k, v in self._resolved_reviews.items()},
+                "rejected_pairs": set(self._rejected_pairs),
+                "rejected_entity_links": set(self._rejected_entity_links),
+                "batch_states": json.loads(json.dumps(self._batch_states)),
+                "next_entity_seq": self._next_entity_seq,
+                "buckets": {
+                    strat: defaultdict(list, {k: list(v) for k, v in keys.items()})
+                    for strat, keys in self._buckets.items()
+                },
+                "trigram_index": defaultdict(
+                    list, {k: list(v) for k, v in self._trigram_index.items()}
+                ),
+                "trigrams_by_id": dict(self._trigrams_by_id),
+            }
+
+    def _restore_snapshot(self, snapshot: dict[str, Any]) -> None:
+        with self._lock:
+            self._records = snapshot["records"]
+            self._adapted_records = snapshot["adapted_records"]
+            self._record_to_entity = snapshot["record_to_entity"]
+            self._entity_to_records = defaultdict(set, snapshot["entity_to_records"])
+            self._record_metadata = snapshot["record_metadata"]
+            self._pending_reviews = snapshot["pending_reviews"]
+            self._resolved_reviews = snapshot["resolved_reviews"]
+            self._rejected_pairs = snapshot["rejected_pairs"]
+            self._rejected_entity_links = snapshot["rejected_entity_links"]
+            self._batch_states = snapshot["batch_states"]
+            self._next_entity_seq = snapshot["next_entity_seq"]
+            self._buckets = snapshot["buckets"]
+            self._trigram_index = snapshot["trigram_index"]
+            self._trigrams_by_id = snapshot["trigrams_by_id"]
+
     def has_record(self, record_id: str) -> bool:
         with self._lock:
             return record_id in self._records
@@ -172,6 +262,22 @@ class EntityIndex:
     def get_entity_records(self, entity_id: str) -> tuple[str, ...]:
         with self._lock:
             return tuple(sorted(self._entity_to_records.get(entity_id, ())))
+
+    def list_entity_ids(self) -> tuple[str, ...]:
+        """Return all active entity IDs in deterministic sorted order."""
+        with self._lock:
+            return tuple(sorted(self._entity_to_records.keys()))
+
+    def get_record_metadata(self, record_id: str) -> dict[str, Any]:
+        """Return stored metadata for *record_id* (empty dict if absent)."""
+        with self._lock:
+            return dict(self._record_metadata.get(record_id, {}))
+
+    def records_dataframe(self) -> pd.DataFrame:
+        """Return indexed adapted records as a DataFrame for MLMatchingEngine."""
+        with self._lock:
+            rows = [dict(self._adapted_records[rid]) for rid in sorted(self._adapted_records)]
+        return pd.DataFrame(rows)
 
     def get_batch_state(self, batch_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -267,6 +373,7 @@ class EntityIndex:
             self._record_metadata[rec_id] = meta_entry
 
             self._index_adapted_record_locked(rec_id, adapted)
+            self._advance_entity_seq_locked(clean_entity_id)
             return rec_id
 
     def _index_adapted_record_locked(
@@ -432,6 +539,11 @@ class EntityIndex:
                 "record_to_entity": self._record_to_entity,
                 "record_metadata": self._record_metadata,
                 "pending_reviews": self._pending_reviews,
+                "resolved_reviews": self._resolved_reviews,
+                "rejected_pairs": [list(p) for p in sorted(self._rejected_pairs)],
+                "rejected_entity_links": [
+                    list(link) for link in sorted(self._rejected_entity_links)
+                ],
                 "batch_states": self._batch_states,
             }
 
@@ -479,6 +591,19 @@ class EntityIndex:
         index._pending_reviews = {
             str(k): dict(v) for k, v in payload.get("pending_reviews", {}).items()
         }
+        index._resolved_reviews = {
+            str(k): dict(v) for k, v in payload.get("resolved_reviews", {}).items()
+        }
+        index._rejected_pairs = {
+            tuple(sorted((str(p[0]), str(p[1]))))
+            for p in payload.get("rejected_pairs", [])
+            if len(p) == 2
+        }
+        index._rejected_entity_links = {
+            (str(link[0]), str(link[1]))
+            for link in payload.get("rejected_entity_links", [])
+            if len(link) == 2
+        }
         index._batch_states = {
             str(k): dict(v) for k, v in payload.get("batch_states", {}).items()
         }
@@ -514,17 +639,23 @@ class EntityIndex:
         df.to_csv(target, index=False)
         return target
 
+    def _advance_entity_seq_locked(self, entity_id: str) -> None:
+        if entity_id.startswith(self.entity_prefix):
+            suffix = entity_id[len(self.entity_prefix) :]
+            if suffix.isdigit():
+                self._next_entity_seq = max(self._next_entity_seq, int(suffix) + 1)
+
     def persist_to_postgres(
         self,
         run_id: str,
         *,
         cfg: Any = None,
+        connection: Any = None,
+        update_existing: bool = True,
     ) -> dict[str, int]:
         """Write current predicted entities and assignments into PostgreSQL ``matching.*`` tables."""
         if not run_id or not run_id.strip():
             raise ValueError("run_id must be a non-empty string.")
-        from db.connection import connect_matcher
-
         clean_run_id = run_id.strip()
         with self._lock:
             entities = sorted(self._entity_to_records.keys())
@@ -543,7 +674,32 @@ class EntityIndex:
                 for rid, eid in sorted(self._record_to_entity.items())
             ]
 
-        conn = connect_matcher(cfg)
+        owns_connection = connection is None
+        if owns_connection:
+            from db.connection import connect_matcher
+
+            conn = connect_matcher(cfg)
+        else:
+            conn = connection
+
+        upsert_sql = (
+            """
+            INSERT INTO matching.record_entity_assignments
+                (run_id, source_record_id, predicted_entity_id, confidence_score)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (run_id, source_record_id) DO UPDATE SET
+                predicted_entity_id = EXCLUDED.predicted_entity_id,
+                confidence_score = EXCLUDED.confidence_score,
+                assigned_at = NOW()
+            """
+            if update_existing
+            else """
+            INSERT INTO matching.record_entity_assignments
+                (run_id, source_record_id, predicted_entity_id, confidence_score)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (run_id, source_record_id) DO NOTHING
+            """
+        )
         try:
             with conn, conn.cursor() as cur:
                 for eid in entities:
@@ -556,15 +712,197 @@ class EntityIndex:
                         (clean_run_id, eid),
                     )
                 for r_id, rec_id, ent_id, conf in assignments:
-                    cur.execute(
-                        """
-                        INSERT INTO matching.record_entity_assignments
-                            (run_id, source_record_id, predicted_entity_id, confidence_score)
-                        VALUES (%s, %s, %s, %s)
-                        ON CONFLICT (run_id, source_record_id) DO NOTHING
-                        """,
-                        (r_id, rec_id, ent_id, conf),
-                    )
+                    cur.execute(upsert_sql, (r_id, rec_id, ent_id, conf))
         finally:
-            conn.close()
+            if owns_connection:
+                conn.close()
         return {"entities_written": len(entities), "assignments_written": len(assignments)}
+
+    @classmethod
+    def from_postgres(
+        cls,
+        run_id: str,
+        *,
+        cfg: Any = None,
+        connection: Any = None,
+        blocking_config: BlockingConfig | None = None,
+        entity_prefix: str = "ENT_",
+        allow_empty: bool = False,
+    ) -> EntityIndex:
+        """Restore an :class:`EntityIndex` and its 5-strategy blocking indexes from PostgreSQL.
+
+        Reads ``matching.predicted_entities``, ``matching.record_entity_assignments``,
+        and ``raw.source_records`` using the least-privilege ``MATCHING_DB_USER`` role
+        (via :func:`db.connection.connect_matcher`) or an injected DB connection.
+        Raises :class:`PostgresRestorationError` on unknown/empty runs, missing raw
+        records, duplicate assignments, invalid entity references, or DB failures.
+        """
+        if not run_id or not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a non-empty string.")
+        clean_run_id = run_id.strip()
+
+        owns_connection = connection is None
+        if owns_connection:
+            from db.connection import connect_matcher
+
+            try:
+                conn = connect_matcher(cfg)
+            except Exception as exc:
+                raise PostgresRestorationError(
+                    f"Failed to connect to PostgreSQL to restore run '{clean_run_id}': {exc}"
+                ) from exc
+        else:
+            conn = connection
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT predicted_entity_id
+                    FROM matching.predicted_entities
+                    WHERE run_id = %s
+                    ORDER BY predicted_entity_id
+                    """,
+                    (clean_run_id,),
+                )
+                entity_rows = cur.fetchall()
+
+                cur.execute(
+                    """
+                    SELECT
+                        a.source_record_id,
+                        a.predicted_entity_id,
+                        a.confidence_score,
+                        a.assigned_at,
+                        r.source_system,
+                        r.patient_name,
+                        r.date_of_birth_raw,
+                        r.gender_raw,
+                        r.phone_number_raw,
+                        r.address_raw,
+                        r.insurance_member_number_raw,
+                        r.record_date_raw,
+                        r.email_address
+                    FROM matching.record_entity_assignments AS a
+                    LEFT JOIN raw.source_records AS r
+                        ON r.source_record_id = a.source_record_id
+                    WHERE a.run_id = %s
+                    ORDER BY a.source_record_id
+                    """,
+                    (clean_run_id,),
+                )
+                assignment_rows = cur.fetchall()
+        except PostgresRestorationError:
+            raise
+        except Exception as exc:
+            raise PostgresRestorationError(
+                f"PostgreSQL query failed while restoring run '{clean_run_id}': {exc}"
+            ) from exc
+        finally:
+            if owns_connection:
+                conn.close()
+
+        valid_entities: set[str] = set()
+        for row in entity_rows:
+            raw_eid = row[0] if row else None
+            if raw_eid is None or not str(raw_eid).strip():
+                raise PostgresRestorationError(
+                    f"Invalid empty predicted_entity_id stored for run '{clean_run_id}'."
+                )
+            valid_entities.add(str(raw_eid).strip())
+
+        if not valid_entities and not assignment_rows:
+            raise PostgresRestorationError(
+                f"Unknown or missing run_id '{clean_run_id}': no predicted entities found."
+            )
+
+        if not assignment_rows:
+            if allow_empty:
+                restored_empty = cls(
+                    blocking_config=blocking_config, entity_prefix=entity_prefix
+                )
+                for eid in sorted(valid_entities):
+                    restored_empty._advance_entity_seq_locked(eid)
+                return restored_empty
+            raise PostgresRestorationError(
+                f"Run '{clean_run_id}' contains {len(valid_entities)} predicted entity row(s) "
+                "but zero record assignments (empty entity index)."
+            )
+
+        index = cls(blocking_config=blocking_config, entity_prefix=entity_prefix)
+        seen_records: set[str] = set()
+        for row in assignment_rows:
+            if len(row) != 13:
+                raise PostgresRestorationError(
+                    f"Unexpected column count ({len(row)}) while restoring run '{clean_run_id}'."
+                )
+            (
+                raw_rec_id,
+                raw_pred_eid,
+                confidence_score,
+                assigned_at,
+                source_system,
+                patient_name,
+                dob_raw,
+                gender_raw,
+                phone_raw,
+                address_raw,
+                insurance_raw,
+                record_date_raw,
+                email_address,
+            ) = row
+
+            if raw_rec_id is None or not str(raw_rec_id).strip():
+                raise PostgresRestorationError(
+                    f"Incomplete database assignment in run '{clean_run_id}': empty source_record_id."
+                )
+            rec_id = str(raw_rec_id).strip()
+            if rec_id in seen_records:
+                raise PostgresRestorationError(
+                    f"Duplicate assignment found in run '{clean_run_id}' for source_record_id '{rec_id}'."
+                )
+            seen_records.add(rec_id)
+
+            if raw_pred_eid is None or not str(raw_pred_eid).strip():
+                raise PostgresRestorationError(
+                    f"Invalid empty predicted_entity_id for '{rec_id}' in run '{clean_run_id}'."
+                )
+            pred_eid = str(raw_pred_eid).strip()
+            if pred_eid not in valid_entities:
+                raise PostgresRestorationError(
+                    f"Inconsistent database state in run '{clean_run_id}': assignment for '{rec_id}' "
+                    f"references missing predicted_entity_id '{pred_eid}'."
+                )
+
+            if patient_name is None:
+                raise PostgresRestorationError(
+                    f"Incomplete database state in run '{clean_run_id}': source_record_id '{rec_id}' "
+                    "is missing from raw.source_records."
+                )
+
+            conf_val = float(confidence_score) if confidence_score is not None else None
+            record_payload: dict[str, Any] = {
+                index.blocking_config.id_column: rec_id,
+                "patient_name": patient_name,
+                "date_of_birth": dob_raw,
+                "gender": gender_raw,
+                "phone_number": phone_raw,
+                "address": address_raw,
+                "insurance_member_number": insurance_raw,
+                "source_system": source_system,
+                "record_date": record_date_raw,
+                "email_address": email_address,
+            }
+            index.add_record(
+                record_payload,
+                pred_eid,
+                confidence_score=conf_val,
+                metadata={
+                    "restored_from_postgres": True,
+                    "run_id": clean_run_id,
+                    "assigned_at": str(assigned_at) if assigned_at is not None else None,
+                },
+            )
+            index._advance_entity_seq_locked(pred_eid)
+
+        return index

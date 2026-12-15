@@ -24,11 +24,21 @@ services:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-development}
       APP_VERSION: ${APP_VERSION:-0.1.0}
       MATCHER_MODE: ${MATCHER_MODE:-stub}
+      MODEL_VERSION: ${MODEL_VERSION:-}
+      MODEL_ARTIFACT_PATH: ${MODEL_ARTIFACT_PATH:-/app/artifacts/models/patient_matcher_model.joblib}
+      MATCHER_CORPUS_PATH: ${MATCHER_CORPUS_PATH:-}
+      ENTITY_INDEX_RUN_ID: ${ENTITY_INDEX_RUN_ID:-}
+      ENTITY_INDEX_STATE_PATH: ${ENTITY_INDEX_STATE_PATH:-/app/artifacts/state/entity_index.json}
+      EVALUATION_SUMMARY_PATH: ${EVALUATION_SUMMARY_PATH:-/app/artifacts/evaluation/error_analysis_summary.json}
+      AUTO_MATCH_THRESHOLD: ${AUTO_MATCH_THRESHOLD:-0.95}
+      REVIEW_THRESHOLD: ${REVIEW_THRESHOLD:-0.65}
       DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_REQUIRED: ${DATABASE_REQUIRED:-false}
       REVIEW_REPOSITORY_MODE: ${REVIEW_REPOSITORY_MODE:-memory}
       REVIEW_API_KEY: ${REVIEW_API_KEY:-}
       REVIEWER_ID: ${REVIEWER_ID:-demo-reviewer}
+    volumes:
+      - ./artifacts:/app/artifacts
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
