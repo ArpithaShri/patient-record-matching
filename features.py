@@ -12,11 +12,12 @@ Expected sample schema columns (configurable via :class:`FeatureConfig`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date
 import math
 import numbers
-from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence, Union
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Literal
 
 import jellyfish
 from rapidfuzz import distance as rf_distance
@@ -41,7 +42,7 @@ __all__ = [
     "extract_pair_features",
 ]
 
-NumericValue = Union[int, float]
+NumericValue = int | float
 
 _GENERATIONAL_SUFFIXES: frozenset[str] = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
 
@@ -152,9 +153,9 @@ class FeatureConfig:
     insurance_column: str = "insurance_member_number"
     source_system_column: str = "source_system"
     phonetic_algorithm: Literal["metaphone", "soundex", "nysiis"] = "metaphone"
-    dob_formats: Optional[Sequence[str]] = None
+    dob_formats: Sequence[str] | None = None
     dob_errors: Literal["coerce", "raise"] = "coerce"
-    address_abbreviations: Optional[Mapping[str, str]] = None
+    address_abbreviations: Mapping[str, str] | None = None
     member_min_full_length: int = 6
 
     def __post_init__(self) -> None:
@@ -183,9 +184,7 @@ def _is_missing(value: Any) -> bool:
                 return True
         except (TypeError, ValueError, OverflowError):
             pass
-    if type(value).__name__ in {"NAType", "NaTType"}:
-        return True
-    return False
+    return type(value).__name__ in {"NAType", "NaTType"}
 
 
 def _coerce_record_mapping(record: Any, label: str) -> Mapping[str, Any]:
@@ -245,9 +244,9 @@ def _strip_generational_suffixes(tokens: list[str]) -> list[str]:
 
 
 def _surname_phonetic_code(
-    ordered_name: Optional[str],
+    ordered_name: str | None,
     encoder: Callable[[str], str],
-) -> Optional[str]:
+) -> str | None:
     """Return phonetic encoding of the surname token, or None if unavailable."""
     if not ordered_name:
         return None
@@ -266,9 +265,7 @@ def _token_initial_compatible(tok_a: str, tok_b: str) -> bool:
         return True
     if len(tok_a) == 1 and tok_b.startswith(tok_a):
         return True
-    if len(tok_b) == 1 and tok_a.startswith(tok_b):
-        return True
-    return False
+    return len(tok_b) == 1 and tok_a.startswith(tok_b)
 
 
 def _names_initial_compatible(ordered_1: str, ordered_2: str) -> bool:
@@ -358,10 +355,10 @@ def _compute_dob_features(
     config: FeatureConfig,
 ) -> dict[str, NumericValue]:
     """Compute date-of-birth comparison, ambiguity, and missingness features."""
-    dob_1: Optional[NormalizedDOB] = normalize_dob(
+    dob_1: NormalizedDOB | None = normalize_dob(
         raw_1, formats=config.dob_formats, errors=config.dob_errors
     )
-    dob_2: Optional[NormalizedDOB] = normalize_dob(
+    dob_2: NormalizedDOB | None = normalize_dob(
         raw_2, formats=config.dob_formats, errors=config.dob_errors
     )
 
@@ -484,10 +481,10 @@ def _compute_insurance_features(
     config: FeatureConfig,
 ) -> dict[str, NumericValue]:
     """Compute insurance member-number features without trusting masked matches as definitive."""
-    mem_1: Optional[NormalizedMemberNumber] = normalize_member_number(
+    mem_1: NormalizedMemberNumber | None = normalize_member_number(
         raw_1, min_full_length=config.member_min_full_length
     )
-    mem_2: Optional[NormalizedMemberNumber] = normalize_member_number(
+    mem_2: NormalizedMemberNumber | None = normalize_member_number(
         raw_2, min_full_length=config.member_min_full_length
     )
 
@@ -526,7 +523,7 @@ def _compute_insurance_features(
     }
 
 
-def _normalize_gender(value: Any) -> Optional[str]:
+def _normalize_gender(value: Any) -> str | None:
     """Normalise gender strings to canonical tokens; treat unknown/blank as None."""
     if _is_missing(value):
         return None
@@ -540,7 +537,7 @@ def _normalize_gender(value: Any) -> Optional[str]:
     return _GENDER_ALIASES.get(token, token)
 
 
-def _normalize_source_system(value: Any) -> Optional[str]:
+def _normalize_source_system(value: Any) -> str | None:
     """Normalise source_system identifier strings while preserving missingness."""
     if _is_missing(value):
         return None
@@ -592,7 +589,7 @@ def extract_pair_features(
     record_1: Mapping[str, Any] | Any,
     record_2: Mapping[str, Any] | Any,
     *,
-    config: Optional[FeatureConfig] = None,
+    config: FeatureConfig | None = None,
 ) -> dict[str, NumericValue]:
     """Compute numeric similarity features for a pair of patient records.
 
@@ -648,9 +645,9 @@ def extract_pair_features(
 
 def extract_candidate_pair_features(
     records: Iterable[Mapping[str, Any]] | Any,
-    candidate_pairs: Union[BlockingResult, Iterable[CandidatePair]],
+    candidate_pairs: BlockingResult | Iterable[CandidatePair],
     *,
-    config: Optional[FeatureConfig] = None,
+    config: FeatureConfig | None = None,
     include_ids: bool = True,
 ) -> list[dict[str, Any]]:
     """Extract feature dictionaries for all candidate pairs from :mod:`blocking`.
