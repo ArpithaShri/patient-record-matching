@@ -188,3 +188,203 @@ def test_adapter_does_not_invent_twin_family_or_identifier_conflicts() -> None:
     assert ReasonCode.POSSIBLE_TWIN not in codes
     assert ReasonCode.POSSIBLE_FAMILY_MEMBER not in codes
     assert ReasonCode.CONFLICTING_IDENTIFIERS not in codes
+    assert ReasonCode.GENDER_CONFLICT not in codes
+
+
+def test_missing_dob_with_gender_disagreement_triggers_review_only_when_both_present() -> None:
+    adapted_conflict = adapt_feature_evidence(
+        {
+            "name_jaro_winkler": 1.0,
+            "name_missing_either": 0,
+            "dob_missing_either": 1,
+            "gender_disagree": 1,
+            "gender_missing_either": 0,
+        }
+    )
+    reasons_conflict = generate_reasons(adapted_conflict)
+    safety_conflict = assess_safety(
+        DecisionBand.AUTO_MATCH, adapted_conflict, reasons_conflict
+    )
+    assert ReasonCode.GENDER_CONFLICT in [r.code for r in reasons_conflict]
+    assert ReasonCode.GENDER_CONFLICT in safety_conflict.safety_flags
+    assert safety_conflict.requires_review is True
+    assert safety_conflict.recommended_action is RecommendedAction.MANUAL_REVIEW
+
+    # Gender disagreement with present DOB must not automatically trigger GENDER_CONFLICT.
+    adapted_dob_present = adapt_feature_evidence(
+        {
+            "name_jaro_winkler": 1.0,
+            "name_missing_either": 0,
+            "dob_missing_either": 0,
+            "dob_exact_match": 1,
+            "gender_disagree": 1,
+            "gender_missing_either": 0,
+        }
+    )
+    assert ReasonCode.GENDER_CONFLICT not in [
+        r.code for r in generate_reasons(adapted_dob_present)
+    ]
+
+    # Missing gender must never be treated as a disagreement.
+    adapted_missing_gender = adapt_feature_evidence(
+        {
+            "dob_missing_either": 1,
+            "gender_disagree": 0,
+            "gender_missing_either": 1,
+        }
+    )
+    assert ReasonCode.GENDER_CONFLICT not in [
+        r.code for r in generate_reasons(adapted_missing_gender)
+    ]
+
+
+def test_full_insurance_conflict_prevents_auto_match_while_partial_or_missing_do_not() -> None:
+    adapted_full_conflict = adapt_feature_evidence(
+        {
+            "name_jaro_winkler": 1.0,
+            "name_missing_either": 0,
+            "insurance_full_exact_match": 0,
+            "insurance_exact_visible_match": 0,
+            "insurance_partial_either": 0,
+            "insurance_missing_either": 0,
+        }
+    )
+    reasons_conflict = generate_reasons(adapted_full_conflict)
+    safety_conflict = assess_safety(
+        DecisionBand.AUTO_MATCH, adapted_full_conflict, reasons_conflict
+    )
+    assert ReasonCode.INSURANCE_CONFLICT in [r.code for r in reasons_conflict]
+    assert ReasonCode.INSURANCE_CONFLICT in safety_conflict.safety_flags
+    assert safety_conflict.requires_review is True
+    assert safety_conflict.recommended_action is RecommendedAction.MANUAL_REVIEW
+
+    # Partial mismatch must not be reported as a full-identifier conflict.
+    adapted_partial_mismatch = adapt_feature_evidence(
+        {
+            "insurance_full_exact_match": 0,
+            "insurance_exact_visible_match": 0,
+            "insurance_partial_either": 1,
+            "insurance_missing_either": 0,
+        }
+    )
+    assert ReasonCode.INSURANCE_CONFLICT not in [
+        r.code for r in generate_reasons(adapted_partial_mismatch)
+    ]
+
+    # Missing insurance must not be reported as a full-identifier conflict.
+    adapted_missing = adapt_feature_evidence(
+        {
+            "insurance_full_exact_match": 0,
+            "insurance_exact_visible_match": 0,
+            "insurance_partial_either": 0,
+            "insurance_missing_either": 1,
+        }
+    )
+    assert ReasonCode.INSURANCE_CONFLICT not in [
+        r.code for r in generate_reasons(adapted_missing)
+    ]
+
+
+def test_ambiguous_dob_with_no_overlap_triggers_dob_conflict_and_review() -> None:
+    adapted = adapt_feature_evidence(
+        {
+            "name_jaro_winkler": 0.95,
+            "name_missing_either": 0,
+            "dob_exact_match": 0,
+            "dob_missing_either": 0,
+            "dob_ambiguous_either": 1,
+            "dob_day_month_swapped_match": 0,
+            "dob_one_day_diff": 0,
+        }
+    )
+    reasons = generate_reasons(adapted)
+    safety = assess_safety(DecisionBand.AUTO_MATCH, adapted, reasons)
+    assert ReasonCode.DOB_CONFLICT in [r.code for r in reasons]
+    assert ReasonCode.DOB_CONFLICT in safety.safety_flags
+    assert safety.requires_review is True
+    assert safety.recommended_action is RecommendedAction.MANUAL_REVIEW
+
+
+def test_gender_disagreement_with_dob_conflict_triggers_gender_conflict() -> None:
+    adapted = adapt_feature_evidence(
+        {
+            "name_jaro_winkler": 0.96,
+            "name_missing_either": 0,
+            "dob_exact_match": 0,
+            "dob_missing_either": 0,
+            "dob_ambiguous_either": 1,
+            "dob_day_month_swapped_match": 0,
+            "dob_one_day_diff": 0,
+            "gender_disagree": 1,
+            "gender_missing_either": 0,
+        }
+    )
+    reasons = generate_reasons(adapted)
+    safety = assess_safety(DecisionBand.AUTO_MATCH, adapted, reasons)
+    codes = [r.code for r in reasons]
+    assert ReasonCode.DOB_CONFLICT in codes
+    assert ReasonCode.GENDER_CONFLICT in codes
+    assert safety.requires_review is True
+
+
+def test_possible_twin_and_missing_dob_suspicious_evidence_prevent_auto_match() -> None:
+    # Twin pattern: exact DOB + address/phone + surname match, incompatible first initial.
+    twin_adapted = adapt_feature_evidence(
+        {
+            "name_jaro_winkler": 0.85,
+            "name_token_sort_similarity": 0.76,
+            "name_missing_either": 0,
+            "name_initial_compatible": 0,
+            "name_phonetic_surname_match": 1,
+            "dob_exact_match": 1,
+            "dob_missing_either": 0,
+            "phone_exact_match": 1,
+            "address_similarity": 1.0,
+        }
+    )
+    twin_reasons = generate_reasons(twin_adapted)
+    twin_safety = assess_safety(DecisionBand.AUTO_MATCH, twin_adapted, twin_reasons)
+    assert ReasonCode.POSSIBLE_TWIN in [r.code for r in twin_reasons]
+    assert twin_safety.requires_review is True
+    assert twin_safety.recommended_action is RecommendedAction.MANUAL_REVIEW
+
+    # Token-order reversal fooling Jaro-Winkler with very low token-sort similarity.
+    swapped_twin_adapted = adapt_feature_evidence(
+        {
+            "name_jaro_winkler": 0.94,
+            "name_token_sort_similarity": 0.44,
+            "name_missing_either": 0,
+            "name_initial_compatible": 0,
+            "name_phonetic_surname_match": 0,
+            "dob_exact_match": 1,
+            "dob_missing_either": 0,
+            "address_similarity": 1.0,
+        }
+    )
+    swapped_reasons = generate_reasons(swapped_twin_adapted)
+    swapped_safety = assess_safety(
+        DecisionBand.AUTO_MATCH, swapped_twin_adapted, swapped_reasons
+    )
+    assert ReasonCode.POSSIBLE_TWIN in [r.code for r in swapped_reasons]
+    assert swapped_safety.requires_review is True
+
+    # Missing DOB with shared surname/address/phone yet incompatible first initials.
+    family_adapted = adapt_feature_evidence(
+        {
+            "name_jaro_winkler": 0.84,
+            "name_token_sort_similarity": 0.78,
+            "name_missing_either": 0,
+            "name_initial_compatible": 0,
+            "name_phonetic_surname_match": 1,
+            "dob_exact_match": 0,
+            "dob_missing_either": 1,
+            "phone_exact_match": 1,
+            "address_similarity": 0.98,
+        }
+    )
+    family_reasons = generate_reasons(family_adapted)
+    family_safety = assess_safety(
+        DecisionBand.AUTO_MATCH, family_adapted, family_reasons
+    )
+    assert ReasonCode.POSSIBLE_FAMILY_MEMBER in [r.code for r in family_reasons]
+    assert family_safety.requires_review is True

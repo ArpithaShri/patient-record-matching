@@ -42,9 +42,11 @@ class ReasonCode(StrEnum):
     ADDRESS_HIGH_SIMILARITY = "ADDRESS_HIGH_SIMILARITY"
     INSURANCE_PARTIAL_MATCH = "INSURANCE_PARTIAL_MATCH"
     INSURANCE_FULL_MATCH = "INSURANCE_FULL_MATCH"
+    INSURANCE_CONFLICT = "INSURANCE_CONFLICT"
     DOB_CONFLICT = "DOB_CONFLICT"
     NAME_CONFLICT = "NAME_CONFLICT"
     PHONE_CONFLICT = "PHONE_CONFLICT"
+    GENDER_CONFLICT = "GENDER_CONFLICT"
     PHONE_MISSING = "PHONE_MISSING"
     ADDRESS_MISSING = "ADDRESS_MISSING"
     INSUFFICIENT_INFORMATION = "INSUFFICIENT_INFORMATION"
@@ -118,12 +120,20 @@ _REASON_DETAILS: dict[ReasonCode, tuple[str, ReasonCategory]] = {
         "Full insurance member identifiers match exactly.",
         ReasonCategory.POSITIVE,
     ),
+    ReasonCode.INSURANCE_CONFLICT: (
+        "Full insurance member identifiers conflict.",
+        ReasonCategory.NEGATIVE,
+    ),
     ReasonCode.DOB_CONFLICT: (
         "Dates of birth conflict.",
         ReasonCategory.NEGATIVE,
     ),
     ReasonCode.NAME_CONFLICT: ("Patient names conflict.", ReasonCategory.NEGATIVE),
     ReasonCode.PHONE_CONFLICT: ("Phone numbers conflict.", ReasonCategory.NEGATIVE),
+    ReasonCode.GENDER_CONFLICT: (
+        "Recorded genders disagree alongside missing or conflicting demographic evidence; verification is required.",
+        ReasonCategory.UNCERTAINTY,
+    ),
     ReasonCode.PHONE_MISSING: (
         "Phone evidence is missing from at least one record.",
         ReasonCategory.UNCERTAINTY,
@@ -155,6 +165,7 @@ _CONFLICT_CODES = (
     ReasonCode.DOB_CONFLICT,
     ReasonCode.NAME_CONFLICT,
     ReasonCode.PHONE_CONFLICT,
+    ReasonCode.INSURANCE_CONFLICT,
     ReasonCode.CONFLICTING_IDENTIFIERS,
 )
 
@@ -246,9 +257,13 @@ def generate_reasons(features: Mapping[str, Any] | None) -> tuple[Reason, ...]:
         codes.append(ReasonCode.INSURANCE_PARTIAL_MATCH)
     if _is_true(evidence, "insurance_full_match"):
         codes.append(ReasonCode.INSURANCE_FULL_MATCH)
+    if _is_true(evidence, "insurance_conflict"):
+        codes.append(ReasonCode.INSURANCE_CONFLICT)
 
     if _is_true(evidence, "name_conflict"):
         codes.append(ReasonCode.NAME_CONFLICT)
+    if _is_true(evidence, "gender_conflict"):
+        codes.append(ReasonCode.GENDER_CONFLICT)
     conflicting_types = evidence.get("conflicting_identifier_types")
     if _is_true(evidence, "identifier_conflict") or (
         isinstance(conflicting_types, list)
@@ -270,6 +285,7 @@ def generate_reasons(features: Mapping[str, Any] | None) -> tuple[Reason, ...]:
         or ReasonCode.DOB_DAY_MONTH_SWAP in codes
         or ReasonCode.PHONE_SUFFIX_MATCH in codes
         or ReasonCode.INSURANCE_PARTIAL_MATCH in codes
+        or ReasonCode.GENDER_CONFLICT in codes
     )
     if not meaningful_evidence:
         codes.append(ReasonCode.INSUFFICIENT_INFORMATION)
@@ -301,6 +317,7 @@ def assess_safety(
         ReasonCode.DOB_DAY_MONTH_SWAP,
         ReasonCode.PHONE_SUFFIX_MATCH,
         ReasonCode.INSURANCE_PARTIAL_MATCH,
+        ReasonCode.GENDER_CONFLICT,
     ):
         if warning in reason_codes:
             flags.append(warning)

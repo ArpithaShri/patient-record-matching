@@ -20,6 +20,7 @@ Blocking strategies implemented:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import math
@@ -70,6 +71,8 @@ _PHONETIC_ENCODERS: dict[str, Callable[[str], str]] = {
     "nysiis": jellyfish.nysiis,
 }
 
+DEFAULT_MAX_TRIGRAM_DF: int = 500
+
 
 @dataclass(frozen=True)
 class BlockingConfig:
@@ -95,6 +98,10 @@ class BlockingConfig:
             to emit a candidate pair from ``name_trigram``.
         max_block_size: Optional upper limit on bucket size; buckets exceeding
             this size are skipped to prevent degenerate quadratic blowup.
+        max_trigram_df: Optional upper limit on inverted-index document
+            frequency for ``name_trigram`` stop-trigram pruning. When set,
+            overrides ``max_block_size`` for ``name_trigram`` only, leaving
+            hash-bucket strategies unaffected.
     """
 
     strategies: tuple[str, ...] = ALL_STRATEGIES
@@ -109,6 +116,7 @@ class BlockingConfig:
     trigram_size: int = 3
     trigram_threshold: float = 0.45
     max_block_size: Optional[int] = None
+    max_trigram_df: Optional[int] = DEFAULT_MAX_TRIGRAM_DF
 
     def __post_init__(self) -> None:
         if not self.strategies:
@@ -136,6 +144,8 @@ class BlockingConfig:
             raise ValueError("trigram_threshold must be in (0.0, 1.0].")
         if self.max_block_size is not None and self.max_block_size < 2:
             raise ValueError("max_block_size must be at least 2 when provided.")
+        if self.max_trigram_df is not None and self.max_trigram_df < 2:
+            raise ValueError("max_trigram_df must be at least 2 when provided.")
 
 
 @dataclass(frozen=True)
@@ -557,45 +567,80 @@ def _run_trigram_strategy(
     prepared: list[_PreparedRecord],
     config: BlockingConfig,
 ) -> dict[tuple[int, int], str]:
-    """Retrieve candidate pairs using an inverted trigram index + Jaccard filter."""
-    trigrams_by_idx: list[frozenset[str]] = []
-    inverted_index: dict[str, list[int]] = defaultdict(list)
+    """Retrieve candidate pairs using exact AllPairs prefix filtering + Jaccard filter.
 
-    for idx, rec in enumerate(prepared):
-        grams = extract_name_trigrams(
+    Orders records by ascending trigram-set size and probes only the rarest
+    ``la - ceil((2 * T / (1 + T)) * la) + 1`` trigrams for each record. When
+    ``max_trigram_df`` and ``max_block_size`` are ``None``, this returns the
+    exact same candidate set as scanning every inverted-index bucket while
+    avoiding quadratic work on ultra-frequent trigrams.
+    """
+    trigrams_raw = [
+        extract_name_trigrams(
             rec.sorted_name, n=config.trigram_size, already_normalised=True
         )
-        trigrams_by_idx.append(grams)
+        for rec in prepared
+    ]
+    order = sorted(range(len(prepared)), key=lambda idx: len(trigrams_raw[idx]))
+    grams_sorted = [trigrams_raw[idx] for idx in order]
+    lengths = [len(g) for g in grams_sorted]
+
+    df: Counter[str] = Counter()
+    inverted_index: dict[str, list[int]] = defaultdict(list)
+    for pos, grams in enumerate(grams_sorted):
         for gram in grams:
-            inverted_index[gram].append(idx)
+            df[gram] += 1
+            inverted_index[gram].append(pos)
+
+    thr = config.trigram_threshold
+    min_ov_factor = 2.0 * thr / (1.0 + thr)
+    trigram_cap = (
+        config.max_trigram_df
+        if config.max_trigram_df is not None
+        else config.max_block_size
+    )
 
     pairs: dict[tuple[int, int], str] = {}
-    for idx_a, grams_a in enumerate(trigrams_by_idx):
-        if not grams_a:
+    for pos_a, (grams_a, len_a) in enumerate(zip(grams_sorted, lengths)):
+        if len_a == 0:
             continue
-        shared_counts: Counter[int] = Counter()
-        for gram in grams_a:
+        min_ov = math.ceil(min_ov_factor * len_a)
+        pref_len = len_a - min_ov + 1
+        max_len_b = math.floor(len_a / thr)
+        sorted_ga = sorted(grams_a, key=lambda gram: df[gram])
+
+        candidates_pos: set[int] = set()
+        for gram in sorted_ga[:pref_len]:
             bucket = inverted_index[gram]
-            if len(bucket) < 2:
+            bucket_len = len(bucket)
+            if bucket_len < 2:
                 continue
-            if config.max_block_size is not None and len(bucket) > config.max_block_size:
+            if trigram_cap is not None and bucket_len > trigram_cap:
                 continue
-            for idx_b in bucket:
-                if idx_b > idx_a:
-                    shared_counts[idx_b] += 1
+            start = bisect_right(bucket, pos_a)
+            for bi in range(start, bucket_len):
+                pos_b = bucket[bi]
+                if lengths[pos_b] > max_len_b:
+                    break
+                candidates_pos.add(pos_b)
 
-        if not shared_counts:
+        if not candidates_pos:
             continue
 
-        len_a = len(grams_a)
-        id_a = prepared[idx_a].record_id
-        for idx_b, shared in shared_counts.items():
-            len_b = len(trigrams_by_idx[idx_b])
+        orig_idx_a = order[pos_a]
+        id_a = prepared[orig_idx_a].record_id
+        for pos_b in candidates_pos:
+            grams_b = grams_sorted[pos_b]
+            len_b = lengths[pos_b]
+            shared = len(grams_a & grams_b)
+            if shared < min_ov:
+                continue
             union = len_a + len_b - shared
             jaccard = shared / union if union > 0 else 0.0
-            if jaccard >= config.trigram_threshold:
+            if jaccard >= thr:
+                orig_idx_b = order[pos_b]
                 pair = _canonical_pair_indices(
-                    idx_a, idx_b, id_a, prepared[idx_b].record_id
+                    orig_idx_a, orig_idx_b, id_a, prepared[orig_idx_b].record_id
                 )
                 pairs[pair] = f"jaccard={jaccard:.3f}"
 
