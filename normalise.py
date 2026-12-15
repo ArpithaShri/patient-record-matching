@@ -64,6 +64,8 @@ DEFAULT_DOB_FORMATS: tuple[str, ...] = (
     "%d.%m.%Y",
     "%m.%d.%Y",
     "%Y%m%d",
+    "%d-%b-%Y",
+    "%d-%B-%Y",
     "%d %b %Y",
     "%d %B %Y",
     "%b %d %Y",

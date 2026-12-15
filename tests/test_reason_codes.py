@@ -154,6 +154,18 @@ def test_reason_codes_are_unique_ordered_deterministic_and_categorized() -> None
             RecommendedAction.MANUAL_REVIEW,
             True,
         ),
+        (
+            DecisionBand.AUTO_MATCH,
+            {"name_exact_match": True, "insurance_conflict": True},
+            RecommendedAction.MANUAL_REVIEW,
+            True,
+        ),
+        (
+            DecisionBand.AUTO_MATCH,
+            {"name_exact_match": True, "gender_conflict": True},
+            RecommendedAction.MANUAL_REVIEW,
+            True,
+        ),
     ],
 )
 def test_safety_recommendations_keep_raw_band_separate(

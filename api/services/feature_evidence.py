@@ -83,7 +83,7 @@ def adapt_feature_evidence(
     if (
         dob_exact is False
         and dob_missing is False
-        and dob_ambiguous is False
+        and dob_ambiguous is not None
         and dob_swap is False
         and dob_one_day is False
     ):
@@ -108,6 +108,7 @@ def adapt_feature_evidence(
     insurance_full = _flag(adapted, "insurance_full_exact_match")
     insurance_visible = _flag(adapted, "insurance_exact_visible_match")
     insurance_partial = _flag(adapted, "insurance_partial_either")
+    insurance_missing = _flag(adapted, "insurance_missing_either")
     if insurance_full is True:
         adapted.setdefault("insurance_full_match", True)
     elif (
@@ -116,5 +117,58 @@ def adapt_feature_evidence(
         and insurance_partial is True
     ):
         adapted.setdefault("insurance_partial_match", True)
+    elif (
+        insurance_full is False
+        and insurance_visible is False
+        and insurance_partial is False
+        and insurance_missing is False
+    ):
+        adapted.setdefault("insurance_conflict", True)
+
+    gender_disagree = _flag(adapted, "gender_disagree")
+    gender_missing = _flag(adapted, "gender_missing_either")
+    if (
+        gender_disagree is True
+        and gender_missing is not True
+        and (
+            dob_missing is True
+            or adapted.get("dob_conflict") is True
+            or name_missing is True
+        )
+    ):
+        adapted.setdefault("gender_conflict", True)
+
+    name_init_compat = _flag(adapted, "name_initial_compatible")
+    surname_phonetic = _flag(adapted, "name_phonetic_surname_match")
+    jw_score = name_scores.get("name_jaro_winkler")
+    ts_score = name_scores.get("name_token_sort_similarity")
+    addr_sim = _similarity(adapted.get("address_similarity"))
+    if (
+        name_missing is False
+        and name_init_compat is False
+        and jw_score is not None
+        and ts_score is not None
+        and ts_score < 0.90
+        and (jw_score < 0.90 or ts_score < 0.75)
+    ):
+        supporting: list[str] = []
+        if dob_exact is True:
+            supporting.append("dob_match")
+        if phone_exact is True:
+            supporting.append("phone_match")
+        if addr_sim is not None and addr_sim >= 0.90:
+            supporting.append("address_similarity")
+        if surname_phonetic is True:
+            supporting.append("name_phonetic_surname_match")
+
+        if dob_exact is True and len(supporting) >= 2:
+            adapted.setdefault("possible_twin", True)
+            adapted.setdefault("twin_supporting_features", supporting)
+        elif dob_missing is True:
+            if len(supporting) >= 2:
+                adapted.setdefault("possible_family_member", True)
+                adapted.setdefault("family_supporting_features", supporting)
+            elif surname_phonetic is False:
+                adapted.setdefault("name_conflict", True)
 
     return adapted

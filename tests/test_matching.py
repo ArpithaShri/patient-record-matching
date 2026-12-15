@@ -143,6 +143,13 @@ class TestNormalizeDOB:
         assert res.canonical == "2020-02-29"
         assert res.swapped is None
 
+    def test_hyphenated_month_abbreviation_format(self) -> None:
+        res = normalize_dob("17-Nov-1978")
+        assert res is not None
+        assert res.canonical == "1978-11-17"
+        assert res.is_ambiguous is False
+        assert res.swapped is None
+
     @pytest.mark.parametrize(
         "malformed",
         ["not-a-date", "2021-02-29", "32/13/1990", "1990/15"],

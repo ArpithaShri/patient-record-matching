@@ -187,6 +187,50 @@ class TestNameTrigram:
         assert strict.unique_pairs_count == 0
         assert loose.unique_pairs_count == 1
 
+    def test_max_trigram_df_prunes_stop_trigrams_without_affecting_hash_passes(self) -> None:
+        records = [
+            _make_record("R1", patient_name="Ada Smith", phone_number="555-123-4567"),
+            _make_record("R2", patient_name="Bob Smith", phone_number="555-123-4567"),
+            _make_record("R3", patient_name="Cal Smith", phone_number="555-999-0000"),
+            _make_record("R4", patient_name="Dan Smith", phone_number="555-888-0000"),
+        ]
+        # All 4 share "smith" trigrams (df=4) and have disjoint first-name trigrams;
+        # max_trigram_df=2 skips the trigram pass while phone_last_7 still retrieves (R1, R2).
+        cfg = BlockingConfig(
+            strategies=(STRATEGY_NAME_TRIGRAM, STRATEGY_PHONE_LAST_7),
+            max_trigram_df=2,
+        )
+        res = generate_candidate_pairs(records, config=cfg)
+        assert res.strategy_pair_counts[STRATEGY_NAME_TRIGRAM] == 0
+        assert res.strategy_pair_counts[STRATEGY_PHONE_LAST_7] == 1
+        assert res.unique_pairs_count == 1
+        assert res.pairs[0].strategies == (STRATEGY_PHONE_LAST_7,)
+
+        with pytest.raises(ValueError):
+            BlockingConfig(max_trigram_df=1)
+
+    def test_prefix_filter_trigram_matches_exact_jaccard_across_lengths(self) -> None:
+        records = [
+            _make_record("A1", patient_name="Al Li"),
+            _make_record("A2", patient_name="Al Li"),
+            _make_record("A3", patient_name="Jonathan Anderson"),
+            _make_record("A4", patient_name="Johnathan Anderson"),
+            _make_record("A5", patient_name="Michael Williams"),
+            _make_record("A6", patient_name="Micheal Williams"),
+        ]
+        res_45 = generate_candidate_pairs(
+            records, config=BlockingConfig(strategies=(STRATEGY_NAME_TRIGRAM,), trigram_threshold=0.45)
+        )
+        pair_ids_45 = {(p.record_id_1, p.record_id_2) for p in res_45.pairs}
+        assert ("A1", "A2") in pair_ids_45
+        assert ("A3", "A4") in pair_ids_45
+        assert ("A5", "A6") in pair_ids_45
+
+        res_100 = generate_candidate_pairs(
+            records, config=BlockingConfig(strategies=(STRATEGY_NAME_TRIGRAM,), trigram_threshold=1.0)
+        )
+        assert {(p.record_id_1, p.record_id_2) for p in res_100.pairs} == {("A1", "A2")}
+
 
 # ---------------------------------------------------------------------------
 # Strategy 5: Sorted name tokens
