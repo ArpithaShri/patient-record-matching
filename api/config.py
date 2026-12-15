@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     database_required: bool | None = None
     model_version: str | None = None
     matcher_mode: Literal["stub", "ml"] = "stub"
+    model_artifact_path: str | None = None
+    matcher_corpus_path: str | None = None
+    entity_index_run_id: str | None = None
+    entity_index_state_path: str | None = None
+    evaluation_summary_path: str | None = None
     log_level: str = "INFO"
     auto_match_threshold: FiniteFloat = Field(
         default=0.95,
@@ -44,6 +49,15 @@ class Settings(BaseSettings):
     review_api_key: SecretStr | None = None
     reviewer_id: str = Field(default="demo-reviewer", min_length=1, max_length=128)
     review_load_demo_fixtures: bool = False
+
+    @field_validator("review_repository_mode", mode="before")
+    @classmethod
+    def normalize_review_repository_mode(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip().lower() == "inmemory":
+            return "memory"
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
     @field_validator("auto_match_threshold", "review_threshold", mode="before")
     @classmethod

@@ -83,6 +83,7 @@ python -m db.validate_db
 |---|---|---|---|
 | `raw` | Source records (`230,000`), source catalog, batch metadata, convenience views (`v_baseline_records`, `v_source_e_records`, `v_late_batch_records`). Zero ground-truth columns. | `SELECT` only | `SELECT` only |
 | `matching` | Baseline `split_records` (`200,000` rows — baseline only), plus downstream prediction target tables (`predicted_entities`, `record_entity_assignments`). | `SELECT` on `split_records`; `SELECT/INSERT/UPDATE/DELETE` on prediction tables | `SELECT` only |
+| `review` | Durable review queue (`review.review_queue`) and immutable audit log (`review.review_decision_audit`) created by migration `006`. | `SELECT, INSERT, UPDATE` on `review_queue`; `SELECT, INSERT` on `review_decision_audit` | `SELECT` only |
 | `eval` | Master identities (`140,250`), ground-truth mappings (`230,000`), `dev_pairs` (`29,108`), and views (`v_train_ground_truth`, `v_dev_ground_truth`, `v_sealed_test_ground_truth`). | **DENIED (`permission denied`)** | `SELECT` only (read-only) |
 
 > **Baseline vs. Extension Splits:** Only the original `200,000` baseline records (`batch_id = 'baseline_4source'`) receive `train`/`dev`/`test` split assignments in `matching.split_records` and `eval.ground_truth_mappings`. Source E (`20,000`) and `late_batch` (`10,000`) intentionally remain outside baseline splits (`split_name IS NULL`) unless a separate extension split is deliberately introduced.
@@ -125,7 +126,7 @@ This checkout adds a modular FastAPI service named **PatientGraph AI** with inte
 
 ### Problem and solution
 
-Healthcare source systems can contain multiple records for one person, with spelling, formatting, missing-field, and source-system variation. This repository provides deterministic synthetic data, normalization, blocking, pairwise similarity features, PostgreSQL ingestion/evaluation boundaries, and an API integration surface. A trained matching scorer is not included in this checkout; the API defaults to an explicitly labeled stub and does not present stub results as real ML output.
+Healthcare source systems can contain multiple records for one person, with spelling, formatting, missing-field, and source-system variation. This repository provides deterministic synthetic data, normalization (`normalise.py`), five-strategy blocking (`blocking.py`), 34 pairwise similarity features (`features.py`), trained ML classifiers (`classifier.py`, `scripts/train_matcher.py`), safety-aware incremental entity linking (`entity_index.py`, `incremental_linker.py`), error analysis & threshold calibration (`evaluation/`), PostgreSQL ingestion/review/entity schemas (`db/migrations/`), and an integrated FastAPI service (`api/`). The API defaults to `MATCHER_MODE=stub` for quick development demos and runs real ML + PostgreSQL + incremental linking when `MATCHER_MODE=ml` and `REVIEW_REPOSITORY_MODE=postgres` are configured.
 
 ### Technology and supported runtime
 
@@ -145,11 +146,42 @@ Browse `http://127.0.0.1:8000/docs`. With no `DATABASE_URL`, `/health` reports d
 
 ### API and review queue
 
-Endpoints: `GET /health`, `GET /version`, `POST /match`, `GET /review-queue`, `GET /review-queue/{review_id}`, and `POST /review-queue/{review_id}/decision`. Review routes require `X-Review-API-Key`; configure a private development key in ignored `.env`. In-memory development reviews are not durable. PostgreSQL review persistence is not enabled pending schema coordination. Approval records a decision and does not merge records. Full examples and error codes are in [docs/api.md](docs/api.md).
+Endpoints: `GET /health`, `GET /version`, `POST /match`, `POST /link-batch`, `GET /review-queue`, `GET /review-queue/{review_id}`, `POST /review-queue/{review_id}/decision`, `POST /reviews/reconcile`, `GET /entities`, `GET /entities/{entity_id}`, and `GET /evaluation/summary`. Review and reconciliation routes require `X-Review-API-Key`. `REVIEW_REPOSITORY_MODE` supports `memory`/`inmemory` (development only) and `postgres` (`PostgresReviewRepository` backed by `review.review_queue` and `review.review_decision_audit` from migration `006`). Approving or rejecting a review reconciles `IncrementalLinker` and `EntityIndex` state idempotently without overriding hard safety checks. Full examples and error codes are in [docs/api.md](docs/api.md).
 
-### Data, matching and evaluation
+### Pipeline architecture & technology stack
 
-The team has implemented normalization, candidate blocking and deterministic features. No trainer, trained artifact, real scoring pipeline, or final calibrated thresholds were found. `make train` and `make predict` intentionally exit with an explanatory message. To evaluate an actual externally generated prediction CSV, use `source_record_id,predicted_entity_id` columns and run:
+1. **Normalization (`normalise.py`)**: Cleans names, parses configurable/ambiguous DOBs cleanly without guessing, extracts phone digits, normalizes addresses, and detects partial/masked insurance identifiers.
+2. **Blocking (`blocking.py`)**: Multi-pass candidate generation across 5 strategies (`phonetic_surname_birth_year`, `dob_first_initial`, `phone_last_7`, `name_trigram` with `max_trigram_df=500`, and `sorted_name_tokens`).
+3. **Feature Engineering (`features.py`)**: Extracts the canonical 34 numeric pairwise similarity and missingness/conflict indicators without ever using `source_record_id` or ground-truth entity IDs.
+4. **ML Classifier & Matcher (`classifier.py`, `scripts/train_matcher.py`, `matcher.py`)**: Trains and validates `person2-random_forest-v1` on the unsealed `train` split and tunes on `dev`, persisted via `joblib` under `artifacts/models/`.
+5. **Incremental Entity Linking & Safety Gates (`entity_index.py`, `incremental_linker.py`)**: Resolves incoming batches into `AUTO_LINK`, `MANUAL_REVIEW`, or `NEW_ENTITY`, enforces hard conflict safeguards (insurance conflict, DOB conflict, twin/family risk), checkpoints idempotently, and persists/restores `EntityIndex` via PostgreSQL (`persist_to_postgres` / `from_postgres`).
+6. **Human Review Queue & API (`api/`)**: FastAPI (`api.main:app`) + Pydantic v2 + SQLAlchemy + `psycopg2` + Uvicorn (`PostgresReviewRepository` + `InMemoryReviewRepository`) reconciling approve/reject decisions back into `EntityIndex`.
+
+### Training & running the end-to-end demonstration
+
+Train the baseline ML matcher and run offline error analysis/calibration on unsealed `train`/`dev` splits only (never `test` or `test_sealed`):
+
+```powershell
+.\venv\Scripts\python.exe -m scripts.train_matcher
+.\venv\Scripts\python.exe -m scripts.run_error_analysis
+```
+
+Run the complete live PostgreSQL + ML + FastAPI + EntityIndex restoration demonstration (uses only unsealed synthetic dev records from PostgreSQL `raw.source_records`):
+
+```powershell
+.\venv\Scripts\python.exe -m scripts.demo_e2e
+```
+
+### Measured development evaluation results
+
+Metrics below are measured solely on unsealed synthetic `dev` data (`20,011` records, `29,108` pairs) for `person2-random_forest-v1` (the sealed test split was not evaluated):
+
+- **Pairwise classification (`dev_pairs.csv` @ threshold `0.6042`):** Precision `0.9719`, Recall `0.9707`, F1 `0.9713`, PR-AUC `0.9967`, ROC-AUC `0.9979`.
+- **Safety-gated auto-match false positives (`auto_match_threshold=0.95`):** `0` unsafe auto-merges across all hard-negative slices (`hard_negative_twin`, `hard_negative_family`, `hard_negative_lookalike`).
+- **5-strategy blocking recall (`combined_all5_capped`, `max_trigram_df=500`):** `0.9829` (`80,910` candidates vs `200,210,055` naive pairs, reduction ratio `0.999596`).
+- **End-to-end incremental dev holdout (`seed=16,009`, `batch=4,002`):** Precision `1.0000`, Recall `0.9867`, F1 `0.9933` (resolved entities) / F1 `0.8634` when pending manual-review items are held as singletons.
+
+To evaluate predictions (`source_record_id,predicted_entity_id`) against unsealed dev labels:
 
 ```powershell
 python -m evaluation.cli --split dev --predictions-csv .\predictions.csv --gt-source csv --dev-pair-diagnostics
@@ -173,7 +205,9 @@ The isolated test command generates required workspace data in a temporary sourc
 
 ### Verification status and limitations
 
-On Python 3.14.8, the full documented generation and validation sequence passed in a disposable project copy; its complete run reported **262 passed, 6 skipped, 0 failed** (the six database tests are intentionally skipped because the isolated runner does not copy `.env`). With Docker Desktop running, PostgreSQL 18.3 initialized in Team Mode and `tests/test_database.py tests/test_evaluation.py` reported **16 passed, 1 skipped**. Five of the six previously skipped live DB checks passed; the sealed-test query remains skipped because Team Mode contains zero sealed labels. The API and database containers both report healthy; live `/health` reports `database_connected`, `/docs` and `/openapi.json` return 200, and `/version` reports the current Git SHA with `model_version: null`. The matching demo remains in explicit stub mode. Running pytest directly against an ungenerated checkout still encounters the known missing `dataset/master_patients.csv`; `scripts.run_tests_in_isolated_copy` resolves this without changing tracked CSVs. API/Person 3 Ruff checks pass; whole-repository Ruff finds 92 style findings in teammate-owned modules/tests, left unchanged. CI is configured but has not run. See [docs/limitations.md](docs/limitations.md) for the remaining model, review persistence, and team-confirmation dependencies.
+- Live PostgreSQL (`127.0.0.1:5432/patient_matching`, Team Unsealed Mode with `230,000` source rows, migrations `001`–`006`), RBAC isolation, `PostgresReviewRepository`, `EntityIndex.from_postgres()`, and `scripts/demo_e2e.py` pass locally using the least-privilege `track_e_matcher` role via `DBConfig.matcher_sqlalchemy_url()`.
+- Live Uvicorn HTTP server startup (`api.main:app`) passes `/health`, `/version`, `/openapi.json`, and `/evaluation/summary`; full isolated 230K-record dataset generation and unit tests pass via `scripts.run_tests_in_isolated_copy` (sealed test DB checks remain skipped in Team Unsealed Mode).
+- See [docs/limitations.md](docs/limitations.md) for Windows/driver notes (`postgresql+psycopg2://` recommended on Windows host Python 3.14), gitignored model/data artifacts, and UI/Docker notes.
 
 ### Team contributions
 
